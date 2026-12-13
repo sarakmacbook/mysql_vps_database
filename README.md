@@ -76,19 +76,40 @@ Python 3's standard library is sufficient; no pip packages are required. The Pyt
 curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.py | sudo python3 - --port 8080 --install-dir /opt/dockbase
 ```
 
-The shell installer remains available as an alternative:
+The shell installer is also available directly (no Python required):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash
+# Optional: add --port and/or --install-dir after bash -s --
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash -s -- --port 8080 --install-dir /opt/dockbase
 ```
 
 If you already have this repository checked out on the VPS, run `sudo python3 install.py` from its directory. This installs on an Ubuntu/Debian VPS. **It does not install Docker inside Railway or Render**; those platforms do not expose the Docker socket this panel needs.
 
 The installer prints the panel URL when it finishes. Open it on a trusted network and create your access key in the first-run setup screen. Setup is available only until the first key is created, and the key verifier is saved in a persistent Docker volume. If you selected port `8080`, open `http://YOUR_SERVER_IP:8080`.
 
-The install directory is `/opt/dockbase`. Re-running the installer updates and restarts the panel: `sudo python3 /opt/dockbase/install.py` (or `sudo /opt/dockbase/install.sh`). With Docker Compose it uses `docker compose up -d --build`; on hosts without Compose v2 (common on Ubuntu 16.04) it falls back to `docker build` + `docker run`, so nothing extra is required. The container mounts `/var/run/docker.sock` so it can provision database containers on the host.
+The install directory is `/opt/dockbase`. Re-running the installer builds and restarts the panel: `sudo python3 /opt/dockbase/install.py` (or `sudo /opt/dockbase/install.sh`). The installer uses `docker build` and `docker run` whether or not Docker Compose is installed. An existing Compose-managed panel is replaced using the same named config volume, preserving the panel key; database containers and their volumes are left untouched. `compose.yaml` remains available for existing manual Compose installations. The container mounts `/var/run/docker.sock` so it can provision database containers on the host.
 
 If the installer stops with a Docker daemon error such as `connect: no such file or directory` for `/var/run/docker.sock`, Docker is not running. Start it with `sudo systemctl start docker` (or `sudo service docker start`), confirm `sudo docker info` succeeds, then run the install command again.
+
+### Troubleshooting a VPS or Oracle Cloud installation
+
+A container in `Restarting` state cannot serve the panel. Check the actual startup error first; exit code 255 alone does not identify its cause:
+
+```sh
+sudo docker ps -a --filter name=dockbase-panel
+sudo docker logs --tail 100 dockbase-panel
+sudo docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' dockbase-panel
+sudo docker port dockbase-panel
+```
+
+If the container is running, test the published port on the VPS (replace `5445` with your chosen port):
+
+```sh
+curl -v --max-time 5 http://127.0.0.1:5445/api/health
+```
+
+If the local health check succeeds but your browser cannot connect, check Ubuntu's firewall and the Oracle Cloud VCN security list or network security group for an ingress TCP rule for the selected port. Restrict the source to your trusted IPs. A cloud firewall rule will not fix a restarting container. Configure HTTPS before exposing the panel beyond a trusted network. Do not remove the `dockbase-panel-config` or database volumes to troubleshoot: they contain your panel key and database data. Review logs before sharing them and redact any secrets.
 
 Existing installs keep their configured `PANEL_TOKEN` for compatibility. If you no longer have that key and want to use first-run setup instead, remove the `PANEL_TOKEN=...` line from `/opt/dockbase/.env` and rerun the installer. Only do this while the panel is reachable by trusted users; the first visitor to setup can claim the panel.
 
@@ -98,7 +119,7 @@ The installer adapts to end-of-life and older releases:
 
 - **Docker:** it first tries the official `get.docker.com` script. If that refuses the release, it adds Docker's APT repository for the release codename and installs `docker-ce`; if Docker publishes no packages for that codename any more, it falls back to the distribution's `docker.io` package. Existing Docker older than 17.03 is upgraded when possible.
 - **APT:** if `apt-get update` fails (expired release files), Ubuntu sources are switched to `old-releases.ubuntu.com`, with a `*.dockbase-backup` copy of each file kept next to it.
-- **No Compose needed:** the panel is a single container. Compose v2 is used when present and skipped otherwise.
+- **No Compose needed:** the installer runs the single panel container directly with Docker.
 - **Old Docker:** volumes are labeled with `docker volume create --label` (available since Docker 1.13) instead of the `--mount ...,volume-label=` option (Docker 18.09+), so the complete uninstall works on old engines too. Engine 1.13 (the default `docker.io` on 16.04) still cannot run the panel; the installer then asks you to install a newer Docker.
 
 Ubuntu 16.04 and 20.04 standard support has ended, so treat these paths as best-effort, not a guarantee of upstream package availability. The main limit is Docker itself: Ubuntu 16.04's newest available engine is 19.03, and Docker Hub now publishes many official images only as OCI indexes, which very old engines may refuse to pull. If image pulls or the panel build fail on 16.04, the practical fix is to upgrade the operating system.

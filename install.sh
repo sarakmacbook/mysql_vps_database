@@ -9,22 +9,64 @@ REPO_TARBALL="https://codeload.github.com/sarakmacbook/mysql_vps/tar.gz/refs/hea
 INSTALL_DIR="${DOCKBASE_INSTALL_DIR:-/opt/dockbase}"
 MIN_DOCKER_VERSION="17.03"
 
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+info() { printf '%s\n' "$*"; }
+
+usage() {
+  cat <<'EOF'
+Dockbase installer for Ubuntu (16.04+) and Debian (9+).
+
+Usage: install.sh [options]
+
+Options:
+  --port PORT           Web panel port (default: 3000, or the existing
+                        PANEL_PORT when re-installing).
+      --install-dir DIR Installation directory (default: /opt/dockbase).
+  -h, --help            Show this help.
+
+Environment:
+  PANEL_PORT            Same as --port.
+  DOCKBASE_INSTALL_DIR  Same as --install-dir.
+
+Examples:
+  curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash -s -- --port 8080
+  sudo bash install.sh --port 8080 --install-dir /opt/dockbase
+EOF
+}
+
+# Command-line options override the environment; the environment overrides
+# the defaults. Re-running the installer keeps the existing .env port
+# unless --port / PANEL_PORT says otherwise.
 port_provided=0
-if [[ -n "${PANEL_PORT:-}" ]]; then
-  port_provided=1
-elif [[ -n "${PORT:-}" ]]; then
-  PANEL_PORT="$PORT"
-  port_provided=1
-else
-  PANEL_PORT=""
+PANEL_PORT="${PANEL_PORT:-}"
+while (( $# )); do
+  case "$1" in
+    --port)
+      (( $# >= 2 )) || fail '--port requires a value.'
+      PANEL_PORT="$2"; port_provided=1; shift ;;
+    --port=*) PANEL_PORT="${1#*=}"; port_provided=1 ;;
+    --install-dir)
+      (( $# >= 2 )) || fail '--install-dir requires a value.'
+      INSTALL_DIR="$2"; shift ;;
+    --install-dir=*) INSTALL_DIR="${1#*=}" ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "Unknown option: $1 (use --help)" ;;
+  esac
+  shift
+done
+if (( ! port_provided )); then
+  if [[ -n "${PANEL_PORT:-}" ]]; then
+    port_provided=1
+  elif [[ -n "${PORT:-}" ]]; then
+    PANEL_PORT="$PORT"
+    port_provided=1
+  fi
 fi
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
-
-fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-warn() { printf 'Warning: %s\n' "$*" >&2; }
-info() { printf '%s\n' "$*"; }
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Run as root, for example: curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash"
 [[ -r /etc/os-release ]] || fail 'Cannot identify this Linux distribution.'
@@ -89,6 +131,17 @@ start_docker_service() {
 docker_ready() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 docker_server_version() { docker version --format '{{.Server.Version}}' 2>/dev/null || true; }
 
+ensure_panel_owned() {
+  local panel_owner
+  if docker inspect dockbase-panel >/dev/null 2>&1; then
+    panel_owner="$(docker inspect --format '{{index .Config.Labels "dockbase.managed"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Config.Image}}' dockbase-panel)"
+    case "$panel_owner" in
+      true\|*|*\|panel\|dockbase-panel:latest) ;;
+      *) fail 'A container named dockbase-panel already exists but does not appear to be managed by Dockbase. Rename or remove it before continuing.' ;;
+    esac
+  fi
+}
+
 version_ge() {
   [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
 }
@@ -136,8 +189,6 @@ try_docker_repository() {
     warn 'Could not install docker-ce from the Docker repository.'
     return 1
   fi
-  # Compose v2 is not published for every old release; the panel works without it.
-  apt_install docker-compose-plugin || warn 'docker-compose-plugin is unavailable; the panel will be managed directly with docker run.'
   apt_install docker-buildx-plugin || true
   start_docker_service
   # On very old releases the daemon and CLI can start a few seconds apart.
@@ -155,7 +206,6 @@ try_distro_packages() {
   info 'Installing Docker from the distribution packages (docker.io)...'
   ensure_apt_works || return 1
   apt_install docker.io || return 1
-  apt_install docker-compose-v2 || apt_install docker-compose || true
   start_docker_service
   docker_ready && return 0
   warn 'The distribution Docker package installed but the daemon did not start.'
@@ -249,6 +299,10 @@ select_panel_port
 info "Using panel port ${PANEL_PORT}."
 
 docker_installed_by_dockbase=0
+# Reinstalling must not forget that Dockbase originally installed Docker.
+if [[ -r "$INSTALL_DIR/.dockbase-install-state" ]] && grep -q '^DOCKER_INSTALLED_BY_DOCKBASE=1$' "$INSTALL_DIR/.dockbase-install-state"; then
+  docker_installed_by_dockbase=1
+fi
 if ! command -v docker >/dev/null 2>&1; then
   docker_installed_by_dockbase=1
   printf '\nInstalling Docker Engine...\n'
@@ -271,10 +325,7 @@ info "Using Docker ${docker_version:-unknown}."
 if [[ -n "$docker_version" ]] && ! version_ge "$docker_version" "20.10"; then
   warn "Docker ${docker_version} is old. Current Docker Hub images may fail to pull on engines this old; if image pulls or the panel build fail, upgrade the operating system and Docker."
 fi
-
-# The panel is a single container, so Docker Compose is optional.
-panel_method='docker'
-if docker compose version >/dev/null 2>&1; then panel_method='compose'; fi
+ensure_panel_owned
 
 # --- Install files ------------------------------------------------------------
 mkdir -p "$INSTALL_DIR"
@@ -321,32 +372,50 @@ fi
 chmod 600 "$INSTALL_DIR/.env"
 
 # --- Build and start ----------------------------------------------------------
-if [[ "$panel_method" == compose ]]; then
-  printf '\nBuilding and starting the panel with Docker Compose...\n'
-  ( cd "$INSTALL_DIR" && docker compose up -d --build )
-else
-  printf '\nBuilding and starting the panel with docker build + docker run...\n'
-  docker build -t dockbase-panel:latest "$INSTALL_DIR"
-  docker volume create --label database-panel.managed=true dockbase-panel-config >/dev/null
-  docker rm -f dockbase-panel >/dev/null 2>&1 || true
-  docker run -d --name dockbase-panel --restart unless-stopped \
-    --env-file "$INSTALL_DIR/.env" \
-    --publish "${PANEL_PORT}:3000" \
-    --volume /var/run/docker.sock:/var/run/docker.sock \
-    --volume dockbase-panel-config:/app/state \
-    --init --security-opt no-new-privileges:true \
-    --label dockbase.managed=true \
-    dockbase-panel:latest >/dev/null
+# Use one deployment path regardless of whether Compose is installed. A
+# previous Compose install uses the same container and named config volume.
+printf '\nBuilding and starting the panel with Docker...\n'
+docker build -t dockbase-panel:latest "$INSTALL_DIR"
+docker volume create --label database-panel.managed=true dockbase-panel-config >/dev/null
+if docker inspect dockbase-panel >/dev/null 2>&1; then
+  ensure_panel_owned
+  docker rm -f dockbase-panel >/dev/null || fail 'Could not replace the existing Dockbase panel container.'
 fi
+docker run -d --name dockbase-panel --restart unless-stopped \
+  --env-file "$INSTALL_DIR/.env" --env PORT=3000 \
+  --publish "${PANEL_PORT}:3000" \
+  --volume /var/run/docker.sock:/var/run/docker.sock \
+  --volume dockbase-panel-config:/app/state \
+  --init --security-opt no-new-privileges:true \
+  --label dockbase.managed=true \
+  dockbase-panel:latest >/dev/null
 
 umask 077
 {
   printf 'DOCKER_INSTALLED_BY_DOCKBASE=%s\n' "$(( docker_installed_by_dockbase ))"
-  printf 'PANEL_RUN_METHOD=%s\n' "$panel_method"
+  printf 'PANEL_RUN_METHOD=docker\n'
   printf 'DOCKER_VERSION=%s\n' "${docker_version:-unknown}"
 } > "$INSTALL_DIR/.dockbase-install-state"
 if (( docker_installed_by_dockbase )); then
   printf 'Docker was installed by this installer. Use "uninstall.sh --purge-docker" to remove Docker as well.\n'
+fi
+
+# A successful `docker run -d` only means the container was created. Probe
+# inside it before reporting success, independently of host/cloud firewalls.
+printf 'Waiting for the panel to start...\n'
+panel_ready=0
+for attempt in {1..30}; do
+  if docker exec dockbase-panel node -e "fetch('http://127.0.0.1:3000/api/health', { signal: AbortSignal.timeout(2000) }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" >/dev/null 2>&1; then
+    panel_ready=1
+    break
+  fi
+  (( attempt == 30 )) || sleep 1
+done
+if (( ! panel_ready )); then
+  warn 'The panel did not become healthy; it may have exited or be restarting.'
+  docker inspect --format 'Panel status: {{.State.Status}}, exit code: {{.State.ExitCode}}, OOM killed: {{.State.OOMKilled}}, runtime error: {{.State.Error}}' dockbase-panel >&2 || true
+  warn 'Inspect the startup error with: sudo docker logs --tail 100 dockbase-panel'
+  fail 'Panel startup failed. Existing database and panel volumes have not been removed.'
 fi
 
 public_ip="$(detect_public_ip)"
@@ -355,6 +424,6 @@ printf 'Open the panel URL and create your access key during first-time setup.\n
 printf 'Keep your key private. The panel can control Docker on this server.\n'
 printf 'Restrict database ports to trusted IPs in your VPS firewall.\n'
 printf 'Installed at %s\n' "$INSTALL_DIR"
-printf 'Panel management: %s\n' "$([[ "$panel_method" == compose ]] && echo 'docker compose' || echo 'docker run (Docker Compose is not installed)')"
+printf 'Panel management: docker run\n'
 printf 'Update with the same command you used to install, or restart with: sudo %s/install.sh\n' "$INSTALL_DIR"
 printf 'Uninstall completely (removes all databases and their data) with: sudo %s/uninstall.sh\n' "$INSTALL_DIR"

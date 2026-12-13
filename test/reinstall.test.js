@@ -1,0 +1,114 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const repo = path.resolve(__dirname, '..');
+
+function fixture(t, owner) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dockbase-reinstall-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const source = path.join(tmp, 'source');
+  const target = path.join(tmp, 'target');
+  const bin = path.join(tmp, 'bin');
+  fs.mkdirSync(source); fs.mkdirSync(target); fs.mkdirSync(bin);
+  for (const file of ['Dockerfile', 'compose.yaml', '.dockerignore', 'package.json', 'server.js', 'install.py', 'uninstall.sh', 'public']) {
+    fs.cpSync(path.join(repo, file), path.join(source, file), { recursive: true });
+  }
+  // Run the actual installer in a fixture with fake Docker. Bypass only the
+  // root/distro checks so the test can run unprivileged on any CI platform.
+  let installer = fs.readFileSync(path.join(repo, 'install.sh'), 'utf8');
+  installer = installer.replace(/^\[\[ \$\{EUID:.*$/m, ': # root check bypassed in isolated test');
+  installer = installer.replace(/\[\[ -r \/etc\/os-release \]\][\s\S]*?export DEBIAN_FRONTEND=noninteractive/, 'ID=debian\nVERSION_CODENAME=bookworm\nexport DEBIAN_FRONTEND=noninteractive');
+  fs.writeFileSync(path.join(source, 'install.sh'), installer, { mode: 0o755 });
+  fs.writeFileSync(path.join(target, '.env'), 'PANEL_PORT=4400\nPANEL_TOKEN=existing-token\n');
+  fs.writeFileSync(path.join(target, '.dockbase-install-state'), 'DOCKER_INSTALLED_BY_DOCKBASE=1\nPANEL_RUN_METHOD=compose\n');
+  if (owner) fs.writeFileSync(path.join(tmp, 'owner'), owner);
+  const docker = `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$MOCK_DIR/docker.log"
+case "$1" in
+  info) exit 0 ;;
+  version) echo 25.0.0 ;;
+  inspect)
+    [[ -f "$MOCK_DIR/owner" ]] || exit 1
+    if [[ "\${2:-}" == --format ]]; then
+      if [[ "$3" == *'.State.Status'* ]]; then echo 'Panel status: restarting, exit code: 255, OOM killed: false, runtime error:'; else cat "$MOCK_DIR/owner"; fi
+    fi ;;
+  rm) rm -f "$MOCK_DIR/owner" ;;
+  run) echo 'true|<no value>|dockbase-panel:latest' > "$MOCK_DIR/owner" ;;
+  exec) [[ "\${MOCK_HEALTH:-ok}" == ok ]] ;;
+  build|volume) exit 0 ;;
+  *) echo 'unexpected docker call' >&2; exit 1 ;;
+esac
+`;
+  fs.writeFileSync(path.join(bin, 'docker'), docker, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'curl'), '#!/bin/sh\necho 192.0.2.1\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, MOCK_DIR: tmp, DOCKBASE_INSTALL_DIR: target };
+  delete env.PORT; delete env.PANEL_PORT;
+  return {
+    target,
+    run: (args = [], overrides = {}) => spawnSync('bash', [path.join(source, 'install.sh'), ...args], { encoding: 'utf8', env: { ...env, ...overrides } }),
+    calls: () => fs.readFileSync(path.join(tmp, 'docker.log'), 'utf8').trim().split('\n'),
+  };
+}
+
+test('reinstall migrates Compose once and retains config, then replaces the same panel', t => {
+  const f = fixture(t, '<no value>|panel|dockbase-panel:latest');
+  for (let i = 0; i < 2; i++) {
+    const result = f.run();
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const calls = f.calls();
+  assert.equal(calls.filter(x => x === 'rm -f dockbase-panel').length, 2);
+  assert.equal(calls.filter(x => x.startsWith('run -d --name dockbase-panel ')).length, 2);
+  assert.ok(calls.filter(x => x.startsWith('run ')).every(x => x.includes('--publish 4400:3000') && x.includes('dockbase-panel-config:/app/state') && x.includes('--env PORT=3000')));
+  assert.ok(!calls.some(x => x.startsWith('compose ') || x.startsWith('volume rm')));
+  assert.match(fs.readFileSync(path.join(f.target, '.env'), 'utf8'), /PANEL_PORT=4400\nPANEL_TOKEN=existing-token/);
+  assert.match(fs.readFileSync(path.join(f.target, '.dockbase-install-state'), 'utf8'), /DOCKER_INSTALLED_BY_DOCKBASE=1\nPANEL_RUN_METHOD=docker/);
+});
+
+test('installer reports a restarting panel instead of claiming it is ready', t => {
+  const f = fixture(t, null);
+  const result = f.run([], { MOCK_HEALTH: 'fail' });
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.stdout, /Dockbase is ready/);
+  assert.match(result.stderr, /Panel status: restarting, exit code: 255/);
+  assert.match(result.stderr, /docker logs --tail 100 dockbase-panel/);
+  assert.equal(f.calls().filter(x => x.startsWith('exec ')).length, 30);
+  assert.ok(!f.calls().some(x => x.startsWith('volume rm')));
+});
+
+test('reinstall refuses to remove an unrelated container', t => {
+  const f = fixture(t, '<no value>|<no value>|other:latest');
+  const result = f.run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /does not appear to be managed by Dockbase/);
+  assert.ok(!f.calls().some(x => x.startsWith('rm ') || x.startsWith('run ') || x.startsWith('build ') || x.startsWith('volume ')));
+  assert.equal(fs.readFileSync(path.join(f.target, '.env'), 'utf8'), 'PANEL_PORT=4400\nPANEL_TOKEN=existing-token\n');
+});
+
+test('installer accepts explicit port and gives it precedence over the environment', t => {
+  const f = fixture(t, null);
+  const result = f.run(['--port', '8080'], { PANEL_PORT: '8081' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(f.calls().some(x => x.startsWith('run ') && x.includes('--publish 8080:3000')));
+  assert.match(fs.readFileSync(path.join(f.target, '.env'), 'utf8'), /PANEL_PORT=8080/);
+});
+
+test('installer honors the PANEL_PORT environment variable', t => {
+  const f = fixture(t, null);
+  const result = f.run([], { PANEL_PORT: '8082' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(f.calls().some(x => x.startsWith('run ') && x.includes('--publish 8082:3000')));
+});
+
+test('installer rejects invalid ports before invoking Docker', t => {
+  const f = fixture(t, null);
+  const result = f.run(['--port', '65536']);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /PANEL_PORT must be a number/);
+});
