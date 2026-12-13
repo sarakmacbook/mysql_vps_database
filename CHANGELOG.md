@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Deploying a database whose data volume already exists (kept from a removed container) is now refused with `409` and guidance, instead of silently reusing the old data and credentials while showing a new password that does not work.
+- Failed deploys preserve their data volumes, and concurrent volume creation is checked before use to avoid deleting or reusing another deployment’s data.
+- MySQL and MariaDB now reject the reserved `root` username with `400` before Docker is called, instead of deploying a container the image refuses to start.
+- Empty-string deploy fields (name, database, username, host, port) are now rejected with `400` instead of silently falling back to defaults.
+- `docker run` (image pulls) is now bounded by a 10-minute timeout with a matching request timeout, so first-time pulls on slow connections no longer fail with a generic timeout.
+
 ## [1.1.0] - 2026-11-24
 
 ### Added

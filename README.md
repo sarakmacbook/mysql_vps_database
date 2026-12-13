@@ -60,7 +60,7 @@ mysql://user:password@db-host:3306/p2p
 | MongoDB | `mongo:8` | 27017 | `mongodb://user:password@host:27017/database?authSource=admin` |
 | Redis | `redis:7-alpine` | 6379 | `redis://:password@host:6379/0` |
 
-Each database gets a named Docker volume and `unless-stopped` restart policy. The volume is labeled `database-panel.managed=true`. Removing a container from the panel deliberately keeps its volume and data; `uninstall.sh` erases both.
+Each database gets a named Docker volume and `unless-stopped` restart policy. The volume is labeled `database-panel.managed=true`. Removing a container from the panel deliberately keeps its volume and data; failed deploys also keep their volumes as a precaution, and `uninstall.sh` erases both. Because a kept volume still holds the original data and credentials, deploying again with the same container name is refused (`409`) instead of silently reusing it with a new password that would not work — choose a different name, or delete the old volume first with `docker volume rm <name>-data` (this permanently deletes the old data).
 
 ## VPS installer details
 
@@ -156,7 +156,7 @@ curl -H "Authorization: Bearer <panel-key>" http://HOST:3000/api/databases
 
 Lifecycle and delete actions apply only to containers labeled `database-panel.managed=true`.
 
-Error codes: `400` invalid input · `401` invalid panel key · `404` unknown route or unmanaged container · `409` Docker name/port conflict · `413` request body too large · `429` rate limited (check `Retry-After`) · `502` Docker daemon or timeout error.
+Error codes: `400` invalid input · `401` invalid panel key · `404` unknown route or unmanaged container · `409` Docker name/port conflict or a leftover data volume from a removed container · `413` request body too large · `429` rate limited (check `Retry-After`) · `502` Docker daemon or timeout error.
 
 ## Railway and Render configuration
 
