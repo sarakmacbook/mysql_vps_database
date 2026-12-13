@@ -51,7 +51,7 @@ function rateLimited(req, limit, windowMs) {
 }
 const DB_TYPES = {
   mysql: {
-    name: 'MySQL', image: 'mysql:8.4', port: 3306, dataPath: '/var/lib/mysql', defaultUser: 'p2p', defaultDb: 'p2p',
+    name: 'MySQL', image: 'mysql:8.4', port: 3306, dataPath: '/var/lib/mysql', defaultUser: 'p2p', defaultDb: 'p2p', reservedUser: 'root',
     description: 'The world’s most popular open-source relational database.', icon: 'MY', color: 'amber',
     env: (db, user, pass, rootPass) => ['MYSQL_ROOT_PASSWORD=' + rootPass, 'MYSQL_DATABASE=' + db, 'MYSQL_USER=' + user, 'MYSQL_PASSWORD=' + pass],
     url: (user, pass, host, port, db) => `mysql://${enc(user)}:${enc(pass)}@${host}:${port}/${enc(db)}`,
@@ -63,7 +63,7 @@ const DB_TYPES = {
     url: (user, pass, host, port, db) => `postgresql://${enc(user)}:${enc(pass)}@${host}:${port}/${enc(db)}`,
   },
   mariadb: {
-    name: 'MariaDB', image: 'mariadb:11', port: 3306, dataPath: '/var/lib/mysql', defaultUser: 'p2p', defaultDb: 'p2p',
+    name: 'MariaDB', image: 'mariadb:11', port: 3306, dataPath: '/var/lib/mysql', defaultUser: 'p2p', defaultDb: 'p2p', reservedUser: 'root',
     description: 'A community-developed, MySQL-compatible database.', icon: 'MA', color: 'violet',
     env: (db, user, pass, rootPass) => [`MARIADB_ROOT_PASSWORD=${rootPass}`, `MARIADB_DATABASE=${db}`, `MARIADB_USER=${user}`, `MARIADB_PASSWORD=${pass}`],
     url: (user, pass, host, port, db) => `mysql://${enc(user)}:${enc(pass)}@${host}:${port}/${enc(db)}`,
@@ -249,29 +249,62 @@ async function route(req, res) {
       const input = await body(req);
       const db = DB_TYPES[input.type];
       if (!db) return json(res, 400, { error: 'Choose a supported database type.' });
-      const name = safeName(input.name || `${input.type}-p2p`, 'Container name');
-      const database = safeName(input.database || db.defaultDb, 'Database name');
-      const username = safeName(input.username || db.defaultUser, 'Username');
-      const host = safeHost(input.host || 'db-host');
-      const port = Number(input.port || db.port);
+      const name = safeName(input.name ?? `${input.type}-p2p`, 'Container name');
+      const database = safeName(input.database ?? db.defaultDb, 'Database name');
+      const username = safeName(input.username ?? db.defaultUser, 'Username');
+      const host = safeHost(input.host ?? 'db-host');
+      const port = Number(input.port ?? db.port);
       if (!Number.isInteger(port) || port < 1 || port > 65535) return json(res, 400, { error: 'Port must be between 1 and 65535.' });
+      // The MySQL/MariaDB images refuse to start when the application user is
+      // "root" (it is reserved for the database root account). Fail fast with
+      // a clear message instead of deploying a container that exits at once.
+      if (db.reservedUser && username === db.reservedUser) {
+        return json(res, 400, { error: `Username "${db.reservedUser}" is reserved for the database root user. Choose a different username.` });
+      }
       const password = crypto.randomBytes(18).toString('base64url');
       const rootPassword = crypto.randomBytes(24).toString('base64url');
+      const volumeName = `${name}-data`;
+      // A leftover volume from a removed container still holds the old data
+      // and credentials: the database image would skip initialization, so the
+      // new password shown here would not work and the user could not connect.
+      // Refuse with guidance instead of deploying a broken database.
+      let volumeExists = false;
+      try {
+        await docker(['volume', 'inspect', volumeName]);
+        volumeExists = true;
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 404) throw error;
+      }
+      if (volumeExists) {
+        // Tailor the message: is there a live container with this name?
+        let containerExists = false;
+        try {
+          await docker(['inspect', '--format', '{{.Id}}', name]);
+          containerExists = true;
+        } catch (error) {
+          if (!(error instanceof HttpError) || error.status !== 404) throw error;
+        }
+        return json(res, 409, { error: containerExists
+          ? `A container named "${name}" already exists. Remove it first, or choose a different container name.`
+          : `A data volume (${volumeName}) already exists from a previously removed container. Redeploying would reuse its data and original credentials, so the new password would not apply. Choose a different container name, or permanently delete the old data first with: docker volume rm ${volumeName}` });
+      }
       // Create the volume separately so it is labeled for complete uninstall on every Docker version (label support since 1.13).
-      await docker(['volume', 'create', '--label', 'database-panel.managed=true', '--label', `database-panel.type=${input.type}`, `${name}-data`]);
-      const args = ['run', '-d', '--name', name, '--restart', 'unless-stopped', '--label', 'database-panel.managed=true', '--label', `database-panel.type=${input.type}`, '--publish', `${port}:${db.port}`, '--volume', `${name}-data:${db.dataPath}`];
+      // Volume creation is idempotent: another client may have created the
+      // name since inspect. Verify our unique label before using the volume.
+      const deployId = crypto.randomBytes(16).toString('hex');
+      await docker(['volume', 'create', '--label', 'database-panel.managed=true', '--label', `database-panel.type=${input.type}`, '--label', `database-panel.deploy-id=${deployId}`, volumeName]);
+      const owner = await docker(['volume', 'inspect', '--format', '{{ index .Labels "database-panel.deploy-id" }}', volumeName]);
+      if (owner !== deployId) {
+        return json(res, 409, { error: `Data volume ${volumeName} was created concurrently. Choose a different container name.` });
+      }
+      const args = ['run', '-d', '--name', name, '--restart', 'unless-stopped', '--label', 'database-panel.managed=true', '--label', `database-panel.type=${input.type}`, '--publish', `${port}:${db.port}`, '--volume', `${volumeName}:${db.dataPath}`];
       for (const env of db.env(database, username, password, rootPassword)) args.push('--env', env);
       args.push('--env', `TZ=${process.env.TZ || 'UTC'}`);
       args.push(db.image);
       if (db.args) args.push(...db.args(password));
-      let id;
-      try {
-        id = await docker(args);
-      } catch (error) {
-        // Do not leave an unused, empty labeled volume behind when the container cannot start.
-        await docker(['volume', 'rm', `${name}-data`]).catch(() => {});
-        throw error;
-      }
+      // Preserve the volume even on failure: a timed-out Docker command may
+      // already have started a container or written data to it.
+      const id = await docker(args, 600000);
       const connectionString = db.url(username, password, host, port, database);
       return json(res, 201, { id: id.slice(0, 12), name, type: input.type, database, username, password, host, port, image: db.image, connectionString, status: 'starting' });
     }
@@ -310,7 +343,7 @@ const server = http.createServer((req, res) => {
 });
 server.headersTimeout = 10000;
 // Deployments can take a while (image pulls); the Docker timeout bounds them.
-server.requestTimeout = 180000;
+server.requestTimeout = 660000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Database panel listening on http://0.0.0.0:${PORT}`);
   console.log(credential ? 'Panel access key is configured.' : `First-run setup is available at http://0.0.0.0:${PORT}/`);

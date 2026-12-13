@@ -25,6 +25,13 @@ printf '%s\\n' "$*" >> ${JSON.stringify(calls)}
 case "$1" in
   run) echo 0123456789abcdef ;;
   inspect) echo true ;;
+  volume)
+    if [[ "$2" == "create" ]]; then
+      for arg in "$@"; do case "$arg" in database-panel.deploy-id=*) echo "\${arg#*=}" > "$(dirname "$0")/owner" ;; esac; done
+    elif [[ "$2" == "inspect" ]]; then
+      if [[ "$3" == "--format" ]]; then cat "$(dirname "$0")/owner"; else echo "Error: No such volume: $3" >&2; exit 1; fi
+    fi
+    ;;
   ps) printf 'abc123\\tmysql-test\\tmysql:8.4\\trunning\\tUp 1 minute\\t0.0.0.0:3306->3306/tcp\\tmysql\\n' ;;
   *) exit 0 ;;
 esac
@@ -145,10 +152,19 @@ test('corrupt panel config fails closed with a clear error instead of an uncaugh
 
 test('a port conflict from Docker maps to 409, not a generic failure', async () => {
   const conflictTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dockbase-conflict-test-'));
+  const conflictCalls = path.join(conflictTmp, 'calls.log');
   const fakeDocker = path.join(conflictTmp, 'docker');
   fs.writeFileSync(fakeDocker, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(conflictCalls)}
 case "$1" in
   run) echo 'docker: Error response from daemon: driver failed programming external connectivity on endpoint port-test: Bind for 0.0.0.0:3306 failed: port is already allocated.' >&2; exit 1 ;;
+  volume)
+    if [[ "$2" == "create" ]]; then
+      for arg in "$@"; do case "$arg" in database-panel.deploy-id=*) echo "\${arg#*=}" > "$(dirname "$0")/owner" ;; esac; done
+    elif [[ "$2" == "inspect" ]]; then
+      if [[ "$3" == "--format" ]]; then cat "$(dirname "$0")/owner"; else echo "Error: No such volume: $3" >&2; exit 1; fi
+    fi
+    ;;
   *) exit 0 ;;
 esac
 `);
@@ -173,6 +189,8 @@ esac
     });
     assert.equal(response.status, 409);
     assert.match((await response.json()).error, /already allocated/);
+    // Preserve data even if Docker fails or times out after starting a container.
+    assert.doesNotMatch(fs.readFileSync(conflictCalls, 'utf8'), /^volume rm port-test-data$/m);
   } finally {
     conflictServer.kill('SIGTERM');
     fs.rmSync(conflictTmp, { recursive: true, force: true });

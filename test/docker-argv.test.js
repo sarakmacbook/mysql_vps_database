@@ -11,12 +11,46 @@ let server, base, tmp, calls;
 before(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dockbase-test-'));
   calls = path.join(tmp, 'calls.log');
+  const volumes = path.join(tmp, 'volumes.log');
+  const containers = path.join(tmp, 'containers.log');
   const fakeDocker = path.join(tmp, 'docker');
   fs.writeFileSync(fakeDocker, `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(calls)}
 case "$1" in
-  run) echo 0123456789abcdef ;;
-  inspect) echo true ;;
+  run)
+    prev=""
+    for arg in "$@"; do
+      if [[ "$prev" == "--name" ]]; then echo "$arg" >> ${JSON.stringify(containers)}; fi
+      prev="$arg"
+    done
+    echo 0123456789abcdef
+    ;;
+  inspect)
+    if grep -qx "\${!#}" ${JSON.stringify(containers)} 2>/dev/null; then echo true; else echo "Error: No such container: \${!#}" >&2; exit 1; fi
+    ;;
+  rm)
+    grep -vx "\${!#}" ${JSON.stringify(containers)} > ${JSON.stringify(containers)}.tmp 2>/dev/null || true
+    mv ${JSON.stringify(containers)}.tmp ${JSON.stringify(containers)}
+    ;;
+  volume)
+    case "$2" in
+      create)
+        name="\${!#}"
+        if ! grep -qx "$name" ${JSON.stringify(volumes)} 2>/dev/null; then
+          echo "$name" >> ${JSON.stringify(volumes)}
+          for arg in "$@"; do case "$arg" in database-panel.deploy-id=*) echo "\${arg#*=}" > ${JSON.stringify(tmp)}/"$name".owner ;; esac; done
+          if [[ "$name" == "race-test-data" ]]; then echo another-deploy > ${JSON.stringify(tmp)}/"$name".owner; fi
+        fi
+        ;;
+      inspect)
+        name="\${!#}"
+        if grep -qx "$name" ${JSON.stringify(volumes)} 2>/dev/null; then
+          if [[ "$3" == "--format" ]]; then cat ${JSON.stringify(tmp)}/"$name".owner; else echo "[]"; fi
+        else echo "Error: No such volume: $name" >&2; exit 1; fi
+        ;;
+      rm) grep -vx "$3" ${JSON.stringify(volumes)} > ${JSON.stringify(volumes)}.tmp 2>/dev/null || true; mv ${JSON.stringify(volumes)}.tmp ${JSON.stringify(volumes)} ;;
+    esac
+    ;;
   *) exit 0 ;;
 esac
 `);
@@ -67,4 +101,60 @@ test('removing a database only deletes the container and keeps its volume', asyn
   const commands = fs.readFileSync(calls, 'utf8');
   assert.match(commands, /^rm -f mysql-test$/m);
   assert.doesNotMatch(commands, /volume rm/);
+});
+
+test('redeploying over a leftover data volume is refused and the volume is preserved', async () => {
+  // The volume from the removed mysql-test container still exists, so a
+  // redeploy would reuse old data and credentials. The panel must refuse
+  // (409) instead of showing a new password that does not work, and must
+  // not delete the volume.
+  const response = await fetch(`${base}/api/installations`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'mysql', name: 'mysql-test' }),
+  });
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /already exists/);
+  const commands = fs.readFileSync(calls, 'utf8');
+  assert.doesNotMatch(commands, /volume rm mysql-test-data/);
+  const volumes = fs.readFileSync(path.join(tmp, 'volumes.log'), 'utf8');
+  assert.match(volumes, /^mysql-test-data$/m);
+});
+
+test('MySQL and MariaDB reject the reserved root username before Docker is called', async () => {
+  for (const type of ['mysql', 'mariadb']) {
+    const response = await fetch(`${base}/api/installations`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ type, name: `${type}-root-test`, username: 'root' }),
+    });
+    assert.equal(response.status, 400, type);
+    assert.match((await response.json()).error, /reserved/);
+  }
+  const commands = fs.readFileSync(calls, 'utf8');
+  assert.doesNotMatch(commands, /root-test/);
+});
+
+test('empty-string fields are rejected instead of silently falling back to defaults', async () => {
+  const response = await fetch(`${base}/api/installations`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'mysql', name: '' }),
+  });
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /Container name/);
+});
+
+
+test('a volume created concurrently by another deploy is not used or deleted', async () => {
+  const response = await fetch(`${base}/api/installations`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'mysql', name: 'race-test' }),
+  });
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /concurrently/);
+  const commands = fs.readFileSync(calls, 'utf8');
+  assert.doesNotMatch(commands, /^run .*--name race-test /m);
+  assert.doesNotMatch(commands, /^volume rm race-test-data/m);
 });
