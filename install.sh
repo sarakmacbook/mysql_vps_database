@@ -22,7 +22,11 @@ Usage: install.sh [options]
 Options:
   --port PORT           Web panel port (default: 3000, or the existing
                         PANEL_PORT when re-installing).
-      --install-dir DIR Installation directory (default: /opt/dockbase).
+  --install-dir DIR     Installation directory (default: /opt/dockbase).
+  --replace-existing-panel
+                        Replace a container named dockbase-panel even if its
+                        Dockbase ownership cannot be verified. Its Docker
+                        volumes and all other containers are left untouched.
   -h, --help            Show this help.
 
 Environment:
@@ -40,6 +44,7 @@ EOF
 # the defaults. Re-running the installer keeps the existing .env port
 # unless --port / PANEL_PORT says otherwise.
 port_provided=0
+replace_existing_panel=0
 PANEL_PORT="${PANEL_PORT:-}"
 while (( $# )); do
   case "$1" in
@@ -51,6 +56,7 @@ while (( $# )); do
       (( $# >= 2 )) || fail '--install-dir requires a value.'
       INSTALL_DIR="$2"; shift ;;
     --install-dir=*) INSTALL_DIR="${1#*=}" ;;
+    --replace-existing-panel) replace_existing_panel=1 ;;
     -h|--help) usage; exit 0 ;;
     *) fail "Unknown option: $1 (use --help)" ;;
   esac
@@ -134,10 +140,13 @@ docker_server_version() { docker version --format '{{.Server.Version}}' 2>/dev/n
 ensure_panel_owned() {
   local panel_owner
   if docker inspect dockbase-panel >/dev/null 2>&1; then
+    if (( replace_existing_panel )); then
+      return 0
+    fi
     panel_owner="$(docker inspect --format '{{index .Config.Labels "dockbase.managed"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Config.Image}}' dockbase-panel)"
     case "$panel_owner" in
       true\|*|*\|panel\|dockbase-panel:latest) ;;
-      *) fail 'A container named dockbase-panel already exists but does not appear to be managed by Dockbase. Rename or remove it before continuing.' ;;
+      *) fail 'A container named dockbase-panel already exists but does not appear to be managed by Dockbase. If it is an old Dockbase panel, rerun with --replace-existing-panel (this removes only that container and preserves Docker volumes). Otherwise inspect it with: sudo docker inspect dockbase-panel. Rename or remove it yourself before continuing.' ;;
     esac
   fi
 }
@@ -379,6 +388,9 @@ docker build -t dockbase-panel:latest "$INSTALL_DIR"
 docker volume create --label database-panel.managed=true dockbase-panel-config >/dev/null
 if docker inspect dockbase-panel >/dev/null 2>&1; then
   ensure_panel_owned
+  if (( replace_existing_panel )); then
+    warn 'Explicit replacement enabled: removing only the container named dockbase-panel. Docker volumes and other containers will be kept.'
+  fi
   docker rm -f dockbase-panel >/dev/null || fail 'Could not replace the existing Dockbase panel container.'
 fi
 docker run -d --name dockbase-panel --restart unless-stopped \

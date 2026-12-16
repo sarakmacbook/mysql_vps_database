@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Added an explicit `--replace-existing-panel` recovery option for an unrecognized container named `dockbase-panel`; the installer continues to refuse silent replacement by default and preserves Docker volumes when opted in.
+
 - Deploying a database whose data volume already exists (kept from a removed container) is now refused with `409` and guidance, instead of silently reusing the old data and credentials while showing a new password that does not work.
 - Failed deploys preserve their data volumes, and concurrent volume creation is checked before use to avoid deleting or reusing another deployment’s data.
 - MySQL and MariaDB now reject the reserved `root` username with `400` before Docker is called, instead of deploying a container the image refuses to start.

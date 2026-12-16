@@ -87,8 +87,20 @@ test('reinstall refuses to remove an unrelated container', t => {
   const result = f.run();
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /does not appear to be managed by Dockbase/);
+  assert.match(result.stderr, /--replace-existing-panel/);
   assert.ok(!f.calls().some(x => x.startsWith('rm ') || x.startsWith('run ') || x.startsWith('build ') || x.startsWith('volume ')));
   assert.equal(fs.readFileSync(path.join(f.target, '.env'), 'utf8'), 'PANEL_PORT=4400\nPANEL_TOKEN=existing-token\n');
+});
+
+test('explicit replacement removes only the conflicting panel container and keeps its config volume', t => {
+  const f = fixture(t, '<no value>|<no value>|unknown-image:latest');
+  const result = f.run(['--replace-existing-panel']);
+  assert.equal(result.status, 0, result.stderr);
+  const calls = f.calls();
+  assert.ok(calls.includes('rm -f dockbase-panel'));
+  assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
+  assert.ok(calls.includes('volume create --label database-panel.managed=true dockbase-panel-config'));
+  assert.ok(!calls.some(x => x.startsWith('volume rm')));
 });
 
 test('installer accepts explicit port and gives it precedence over the environment', t => {

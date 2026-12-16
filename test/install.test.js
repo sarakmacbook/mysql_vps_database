@@ -31,7 +31,7 @@ def fake_run(command, env, check):
     return types.SimpleNamespace(returncode=0)
 module.subprocess = types.SimpleNamespace(run=fake_run)
 
-sys.argv = ['install.py', '--port', '8080', '--install-dir', sys.argv[2]]
+sys.argv = ['install.py', '--port', '8080', '--install-dir', sys.argv[2], '--replace-existing-panel']
 calls['exit'] = module.main()
 print(json.dumps(calls))
 `;
@@ -54,6 +54,7 @@ test('piped Python installer downloads install.sh and forwards options', { skip:
     assert.equal(path.basename(command[1]), 'install.sh');
     assert.ok(command[1].includes('dockbase-installer-'), 'installer should be downloaded into a temporary directory');
     assert.equal(command[0], 'bash');
+    assert.ok(command.includes('--replace-existing-panel'));
     assert.equal(env.PANEL_PORT, '8080');
     assert.equal(env.DOCKBASE_INSTALL_DIR, path.join(tmp, 'target'));
   } finally {
