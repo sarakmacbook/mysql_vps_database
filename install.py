@@ -37,6 +37,11 @@ def main() -> int:
         "--install-dir",
         help="Installation directory (default: /opt/dockbase)",
     )
+    parser.add_argument(
+        "--replace-existing-panel",
+        action="store_true",
+        help="Replace an unrecognized container named dockbase-panel; preserves Docker volumes and other containers",
+    )
     args = parser.parse_args()
 
     if platform.system() != "Linux":
@@ -51,6 +56,7 @@ def main() -> int:
         env["PANEL_PORT"] = str(args.port)
     if args.install_dir:
         env["DOCKBASE_INSTALL_DIR"] = args.install_dir
+    installer_args = ["--replace-existing-panel"] if args.replace_existing_panel else []
 
     # When piped into `python3 -`, __file__ is a placeholder; always fetch the
     # published installer in that case rather than trusting an install.sh in
@@ -73,7 +79,7 @@ def main() -> int:
 
     print("Starting Dockbase's Ubuntu/Debian VPS installer...", flush=True)
     try:
-        return subprocess.run(["bash", str(installer_path)], env=env, check=False).returncode
+        return subprocess.run(["bash", str(installer_path), *installer_args], env=env, check=False).returncode
     except FileNotFoundError:
         print("ERROR: bash is required to run the Linux installer.", file=sys.stderr)
         return 1

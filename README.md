@@ -90,6 +90,16 @@ The installer prints the panel URL when it finishes. Open it on a trusted networ
 
 The install directory is `/opt/dockbase`. Re-running the installer builds and restarts the panel: `sudo python3 /opt/dockbase/install.py` (or `sudo /opt/dockbase/install.sh`). The installer uses `docker build` and `docker run` whether or not Docker Compose is installed. An existing Compose-managed panel is replaced using the same named config volume, preserving the panel key; database containers and their volumes are left untouched. `compose.yaml` remains available for existing manual Compose installations. The container mounts `/var/run/docker.sock` so it can provision database containers on the host.
 
+If installation reports that a container named `dockbase-panel` exists but cannot verify it belongs to Dockbase, it will not delete it automatically. First inspect it with `sudo docker inspect dockbase-panel`. If it is an old Dockbase panel and you want the installer to replace it, use the explicit opt-in (it removes only that container, reuses/preserves `dockbase-panel-config`, and leaves database containers and volumes alone):
+
+```sh
+sudo python3 /opt/dockbase/install.py --replace-existing-panel
+# or
+sudo /opt/dockbase/install.sh --replace-existing-panel
+```
+
+For a one-command install/update, add `--replace-existing-panel` to the installer arguments, for example: `curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash -s -- --replace-existing-panel`. Do not use this option if you are unsure what the existing container is; rename or remove an unrelated container yourself only after inspecting it.
+
 If the installer stops with a Docker daemon error such as `connect: no such file or directory` for `/var/run/docker.sock`, Docker is not running. Start it with `sudo systemctl start docker` (or `sudo service docker start`), confirm `sudo docker info` succeeds, then run the install command again.
 
 ### Troubleshooting a VPS or Oracle Cloud installation
