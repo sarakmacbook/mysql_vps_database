@@ -144,8 +144,14 @@ ensure_panel_owned() {
       return 0
     fi
     panel_owner="$(docker inspect --format '{{index .Config.Labels "dockbase.managed"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Config.Image}}' dockbase-panel)"
+    # A `dockbase-panel` container is ours when it carries our managed label, was
+    # started by Docker Compose (service name `panel`), or simply runs our own
+    # `dockbase-panel:latest` image. The image match keeps re-installing the
+    # panel idempotent even for containers that lost their label, without needing
+    # the explicit --replace-existing-panel opt-in (which stays required for an
+    # unrelated container that merely shares the reserved name).
     case "$panel_owner" in
-      true\|*|*\|panel\|dockbase-panel:latest) ;;
+      true\|*|*\|panel\|*|*\dockbase-panel:latest) ;;
       *) fail 'A container named dockbase-panel already exists but does not appear to be managed by Dockbase. If it is an old Dockbase panel, rerun with --replace-existing-panel (this removes only that container and preserves Docker volumes). Otherwise inspect it with: sudo docker inspect dockbase-panel. Rename or remove it yourself before continuing.' ;;
     esac
   fi
@@ -390,6 +396,8 @@ if docker inspect dockbase-panel >/dev/null 2>&1; then
   ensure_panel_owned
   if (( replace_existing_panel )); then
     warn 'Explicit replacement enabled: removing only the container named dockbase-panel. Docker volumes and other containers will be kept.'
+  else
+    info 'A Dockbase panel is already running; rebuilding and updating it (your panel key and Docker volumes are preserved).'
   fi
   docker rm -f dockbase-panel >/dev/null || fail 'Could not replace the existing Dockbase panel container.'
 fi
