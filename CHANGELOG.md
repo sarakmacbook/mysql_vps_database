@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Re-installing is now idempotent: a container named `dockbase-panel` running the project's own `dockbase-panel:latest` image is recognized as a Dockbase panel even when it lacks the `dockbase.managed` label, so running the installer again updates it without needing `--replace-existing-panel`. The previous image-only check used a literal `case` pattern that could never match.
 - Added an explicit `--replace-existing-panel` recovery option for an unrecognized container named `dockbase-panel`; the installer continues to refuse silent replacement by default and preserves Docker volumes when opted in.
 
 - Deploying a database whose data volume already exists (kept from a removed container) is now refused with `409` and guidance, instead of silently reusing the old data and credentials while showing a new password that does not work.

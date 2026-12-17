@@ -103,6 +103,19 @@ test('explicit replacement removes only the conflicting panel container and keep
   assert.ok(!calls.some(x => x.startsWith('volume rm')));
 });
 
+test('re-install updates an existing dockbase-panel container running our image even without the replace flag', t => {
+  // Older panels can be missing the dockbase.managed label; the installer must
+  // still treat a container named dockbase-panel running our image as its own.
+  const f = fixture(t, '<no value>|<no value>|dockbase-panel:latest');
+  const result = f.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /does not appear to be managed by Dockbase/);
+  const calls = f.calls();
+  assert.ok(calls.includes('rm -f dockbase-panel'));
+  assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
+  assert.ok(!calls.some(x => x.startsWith('volume rm')));
+});
+
 test('installer accepts explicit port and gives it precedence over the environment', t => {
   const f = fixture(t, null);
   const result = f.run(['--port', '8080'], { PANEL_PORT: '8081' });
