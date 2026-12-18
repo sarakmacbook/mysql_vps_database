@@ -138,22 +138,28 @@ docker_ready() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&
 docker_server_version() { docker version --format '{{.Server.Version}}' 2>/dev/null || true; }
 
 ensure_panel_owned() {
-  local panel_owner
+  local panel_owner panel_mounts
   if docker inspect dockbase-panel >/dev/null 2>&1; then
     if (( replace_existing_panel )); then
       return 0
     fi
     panel_owner="$(docker inspect --format '{{index .Config.Labels "dockbase.managed"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Config.Image}}' dockbase-panel)"
+    panel_mounts="$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' dockbase-panel)"
     # A `dockbase-panel` container is ours when it carries our managed label, was
-    # started by Docker Compose (service name `panel`), or simply runs our own
-    # `dockbase-panel:latest` image. The image match keeps re-installing the
-    # panel idempotent even for containers that lost their label, without needing
-    # the explicit --replace-existing-panel opt-in (which stays required for an
-    # unrelated container that merely shares the reserved name).
+    # started by Docker Compose (service name `panel`), runs our own
+    # `dockbase-panel:latest` image, or mounts our dedicated panel-state volume
+    # (`dockbase-panel-config`). The image and volume matches keep re-installing
+    # idempotent even for containers that lost their label or whose image name
+    # Docker no longer reports, without needing the explicit
+    # --replace-existing-panel opt-in (which stays required for an unrelated
+    # container that merely shares the reserved name).
     case "$panel_owner" in
-      true\|*|*\|panel\|*|*\dockbase-panel:latest) ;;
-      *) fail 'A container named dockbase-panel already exists but does not appear to be managed by Dockbase. If it is an old Dockbase panel, rerun with --replace-existing-panel (this removes only that container and preserves Docker volumes). Otherwise inspect it with: sudo docker inspect dockbase-panel. Rename or remove it yourself before continuing.' ;;
+      true\|*|*\|panel\|*|*\|dockbase-panel:latest) return 0 ;;
     esac
+    case "$panel_mounts" in
+      *dockbase-panel-config*) return 0 ;;
+    esac
+    fail 'A container named dockbase-panel already exists but does not appear to be managed by Dockbase. If it is an old Dockbase panel, rerun with --replace-existing-panel (this removes only that container and preserves Docker volumes). Otherwise inspect it with: sudo docker inspect dockbase-panel. Rename or remove it yourself before continuing.'
   fi
 }
 

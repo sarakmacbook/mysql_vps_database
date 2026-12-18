@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const repo = path.resolve(__dirname, '..');
 
-function fixture(t, owner) {
+function fixture(t, owner, mounts) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dockbase-reinstall-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const source = path.join(tmp, 'source');
@@ -26,6 +26,7 @@ function fixture(t, owner) {
   fs.writeFileSync(path.join(target, '.env'), 'PANEL_PORT=4400\nPANEL_TOKEN=existing-token\n');
   fs.writeFileSync(path.join(target, '.dockbase-install-state'), 'DOCKER_INSTALLED_BY_DOCKBASE=1\nPANEL_RUN_METHOD=compose\n');
   if (owner) fs.writeFileSync(path.join(tmp, 'owner'), owner);
+  if (mounts) fs.writeFileSync(path.join(tmp, 'mounts'), mounts);
   const docker = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$MOCK_DIR/docker.log"
 case "$1" in
@@ -34,9 +35,9 @@ case "$1" in
   inspect)
     [[ -f "$MOCK_DIR/owner" ]] || exit 1
     if [[ "\${2:-}" == --format ]]; then
-      if [[ "$3" == *'.State.Status'* ]]; then echo 'Panel status: restarting, exit code: 255, OOM killed: false, runtime error:'; else cat "$MOCK_DIR/owner"; fi
+      if [[ "$3" == *'.State.Status'* ]]; then echo 'Panel status: restarting, exit code: 255, OOM killed: false, runtime error:'; elif [[ "$3" == *'Mounts'* ]]; then [[ -f "$MOCK_DIR/mounts" ]] && cat "$MOCK_DIR/mounts"; :; else cat "$MOCK_DIR/owner"; fi
     fi ;;
-  rm) rm -f "$MOCK_DIR/owner" ;;
+  rm) rm -f "$MOCK_DIR/owner" "$MOCK_DIR/mounts" ;;
   run) echo 'true|<no value>|dockbase-panel:latest' > "$MOCK_DIR/owner" ;;
   exec) [[ "\${MOCK_HEALTH:-ok}" == ok ]] ;;
   build|volume) exit 0 ;;
@@ -107,6 +108,20 @@ test('re-install updates an existing dockbase-panel container running our image 
   // Older panels can be missing the dockbase.managed label; the installer must
   // still treat a container named dockbase-panel running our image as its own.
   const f = fixture(t, '<no value>|<no value>|dockbase-panel:latest');
+  const result = f.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /does not appear to be managed by Dockbase/);
+  const calls = f.calls();
+  assert.ok(calls.includes('rm -f dockbase-panel'));
+  assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
+  assert.ok(!calls.some(x => x.startsWith('volume rm')));
+});
+
+test('re-install recognizes an existing panel by its config volume even with no labels or image', t => {
+  // A panel that lost its managed label and whose image name Docker no longer
+  // reports must still be treated as ours when it mounts the reserved
+  // dockbase-panel-config state volume, so re-install stays idempotent.
+  const f = fixture(t, '<no value>|<no value>|<no value>', 'dockbase-panel-config');
   const result = f.run();
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stderr, /does not appear to be managed by Dockbase/);
