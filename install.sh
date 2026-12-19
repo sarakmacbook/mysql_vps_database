@@ -467,9 +467,14 @@ if docker inspect --type container dockbase-panel >/dev/null 2>&1; then
   if (( replace_existing_panel )); then
     warn 'Explicit replacement enabled: removing only the container named dockbase-panel. Docker volumes and other containers will be kept.'
   else
-    info 'A Dockbase panel is already running; rebuilding and updating it (your panel key and Docker volumes are preserved).'
+    info 'A Dockbase panel already exists; stopping it before rebuilding and starting the update (your panel key and Docker volumes are preserved).'
   fi
-  docker rm -f dockbase-panel >/dev/null || fail 'Could not replace the existing Dockbase panel container.'
+  if docker stop --time 10 dockbase-panel >/dev/null 2>&1; then
+    docker rm dockbase-panel >/dev/null || fail 'Could not remove the stopped Dockbase panel container.'
+  else
+    warn 'Could not stop the existing panel gracefully; trying a forced container removal.'
+    docker rm -f dockbase-panel >/dev/null || fail 'Could not replace the existing Dockbase panel container.'
+  fi
 fi
 docker run -d --name dockbase-panel --restart unless-stopped \
   --env-file "$INSTALL_DIR/.env" --env PORT=3000 \
