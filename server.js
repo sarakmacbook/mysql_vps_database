@@ -303,7 +303,7 @@ async function route(req, res) {
         // Tailor the message: is there a live container with this name?
         let containerExists = false;
         try {
-          await docker(['inspect', '--format', '{{.Id}}', name]);
+          await docker(['inspect', '--type', 'container', '--format', '{{.Id}}', name]);
           containerExists = true;
         } catch (error) {
           if (!(error instanceof HttpError) || error.status !== 404) throw error;
@@ -334,7 +334,7 @@ async function route(req, res) {
     }
     if (req.method === 'DELETE' && pathname.startsWith('/api/installations/')) {
       const name = safeName(safeDecode(pathname.slice('/api/installations/'.length)), 'Container name');
-      const inspect = await docker(['inspect', '--format', '{{ index .Config.Labels "database-panel.managed" }}', name]);
+      const inspect = await docker(['inspect', '--type', 'container', '--format', '{{ index .Config.Labels "database-panel.managed" }}', name]);
       if (inspect !== 'true') return json(res, 404, { error: 'Managed database not found.' });
       await docker(['rm', '-f', name]);
       return json(res, 200, { ok: true });
@@ -345,7 +345,7 @@ async function route(req, res) {
       const action = slash >= 0 ? rest.slice(slash + 1) : '';
       if (!['stop', 'start', 'restart'].includes(action)) return json(res, 404, { error: 'API route not found.' });
       const name = safeName(rest.slice(0, slash), 'Container name');
-      const inspect = await docker(['inspect', '--format', '{{ index .Config.Labels "database-panel.managed" }}', name]);
+      const inspect = await docker(['inspect', '--type', 'container', '--format', '{{ index .Config.Labels "database-panel.managed" }}', name]);
       if (inspect !== 'true') return json(res, 404, { error: 'Managed database not found.' });
       await docker([action, name]);
       return json(res, 200, { ok: true, name, action });
