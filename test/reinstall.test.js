@@ -77,6 +77,7 @@ case "$1" in
     else
       exit 1
     fi ;;
+  stop) [[ "\${MOCK_STOP_FAIL:-0}" != 1 ]] ;;
   rm) rm -f "$MOCK_DIR/owner" "$MOCK_DIR/mounts" ;;
   run) echo 'true|<no value>|dockbase-panel:latest' > "$MOCK_DIR/owner" ;;
   exec) [[ "\${MOCK_HEALTH:-ok}" == ok ]] ;;
@@ -107,8 +108,15 @@ test('reinstall migrates Compose once and retains config, then replaces the same
     assert.equal(result.status, 0, result.stderr);
   }
   const calls = f.calls();
-  assert.equal(calls.filter(x => x === 'rm -f dockbase-panel').length, 2);
+  assert.equal(calls.filter(x => x === 'stop --time 10 dockbase-panel').length, 2);
+  assert.equal(calls.filter(x => x === 'rm dockbase-panel').length, 2);
   assert.equal(calls.filter(x => x.startsWith('run -d --name dockbase-panel ')).length, 2);
+  const stopIndices = calls.flatMap((command, index) => command === 'stop --time 10 dockbase-panel' ? [index] : []);
+  const removeIndices = calls.flatMap((command, index) => command === 'rm dockbase-panel' ? [index] : []);
+  const startIndices = calls.flatMap((command, index) => command.startsWith('run -d --name dockbase-panel ') ? [index] : []);
+  for (let i = 0; i < 2; i++) {
+    assert.ok(stopIndices[i] < removeIndices[i] && removeIndices[i] < startIndices[i], 'existing panel should stop, be removed, then start');
+  }
   assert.ok(calls.filter(x => x.startsWith('run ')).every(x => x.includes('--publish 4400:3000') && x.includes('dockbase-panel-config:/app/state') && x.includes('--env PORT=3000')));
   assert.ok(!calls.some(x => x.startsWith('compose ') || x.startsWith('volume rm')));
   assert.match(fs.readFileSync(path.join(f.target, '.env'), 'utf8'), /PANEL_PORT=4400\nPANEL_TOKEN=existing-token/);
@@ -156,10 +164,21 @@ test('explicit replacement removes only the conflicting panel container and keep
   const result = f.run(['--replace-existing-panel']);
   assert.equal(result.status, 0, result.stderr);
   const calls = f.calls();
-  assert.ok(calls.includes('rm -f dockbase-panel'));
+  assert.ok(calls.includes('rm dockbase-panel'));
   assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
   assert.ok(calls.includes('volume create --label database-panel.managed=true dockbase-panel-config'));
   assert.ok(!calls.some(x => x.startsWith('volume rm')));
+});
+
+test('re-install falls back to force-removing the panel if graceful stop fails', t => {
+  const f = fixture(t, '<no value>|<no value>|dockbase-panel:latest');
+  const result = f.run([], { MOCK_STOP_FAIL: '1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /Could not stop the existing panel gracefully/);
+  const calls = f.calls();
+  assert.ok(calls.includes('stop --time 10 dockbase-panel'));
+  assert.ok(calls.includes('rm -f dockbase-panel'));
+  assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
 });
 
 test('re-install updates an existing dockbase-panel container running our image even without the replace flag', t => {
@@ -170,7 +189,7 @@ test('re-install updates an existing dockbase-panel container running our image 
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stderr, /does not appear to be managed by Dockbase/);
   const calls = f.calls();
-  assert.ok(calls.includes('rm -f dockbase-panel'));
+  assert.ok(calls.includes('rm dockbase-panel'));
   assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
   assert.ok(!calls.some(x => x.startsWith('volume rm')));
 });
@@ -184,7 +203,7 @@ test('re-install recognizes an existing panel by its config volume even with no 
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stderr, /does not appear to be managed by Dockbase/);
   const calls = f.calls();
-  assert.ok(calls.includes('rm -f dockbase-panel'));
+  assert.ok(calls.includes('rm dockbase-panel'));
   assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
   assert.ok(!calls.some(x => x.startsWith('volume rm')));
 });
@@ -241,7 +260,7 @@ test('installer ignores a dockbase-panel image when no container exists', t => {
   assert.doesNotMatch(result.stderr, /template parsing error/);
   const calls = f.calls();
   assert.ok(calls.filter(x => x.startsWith('inspect ')).every(x => x.includes('--type container')));
-  assert.ok(!calls.includes('rm -f dockbase-panel'));
+  assert.ok(!calls.includes('rm dockbase-panel'));
   assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
 });
 
