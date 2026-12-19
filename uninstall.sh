@@ -117,10 +117,23 @@ docker_ready=0
 if command -v docker >/dev/null 2>&1; then
   if docker info >/dev/null 2>&1; then
     docker_ready=1
-  elif command -v systemctl >/dev/null 2>&1 && systemctl start docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    docker_ready=1
   else
-    warn 'Docker is installed but the daemon is not reachable; container and volume cleanup will be skipped.'
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+      if ! systemctl start docker >/dev/null 2>&1; then
+        systemctl start containerd >/dev/null 2>&1 || true
+        systemctl start docker.socket >/dev/null 2>&1 || true
+        systemctl start docker >/dev/null 2>&1 || true
+      fi
+    elif command -v service >/dev/null 2>&1; then
+      service docker start >/dev/null 2>&1 || true
+    fi
+    for _attempt in 1 2 3 4 5 6; do
+      if docker info >/dev/null 2>&1; then docker_ready=1; break; fi
+      sleep 2
+    done
+    if (( ! docker_ready )); then
+      warn 'Docker is installed but the daemon is not reachable; container and volume cleanup will be skipped.'
+    fi
   fi
 fi
 

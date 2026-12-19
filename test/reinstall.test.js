@@ -30,7 +30,16 @@ function fixture(t, owner, mounts) {
   const docker = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$MOCK_DIR/docker.log"
 case "$1" in
-  info) exit 0 ;;
+  info)
+    count=0
+    [[ -f "$MOCK_DIR/info-count" ]] && count="$(cat "$MOCK_DIR/info-count")"
+    count=$((count + 1))
+    printf '%s' "$count" > "$MOCK_DIR/info-count"
+    if [[ "\${MOCK_INFO_FAILS:-0}" == "always" ]] || (( count <= \${MOCK_INFO_FAILS:-0} )); then
+      echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2
+      exit 1
+    fi
+    exit 0 ;;
   version) echo 25.0.0 ;;
   inspect)
     [[ -f "$MOCK_DIR/owner" ]] || exit 1
@@ -45,15 +54,17 @@ case "$1" in
 esac
 `;
   fs.writeFileSync(path.join(bin, 'docker'), docker, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\nprintf "systemctl %s\\n" "$*" >> "$MOCK_DIR/service.log"\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'service'), '#!/bin/sh\nprintf "service %s\\n" "$*" >> "$MOCK_DIR/service.log"\nexit 0\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'curl'), '#!/bin/sh\necho 192.0.2.1\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, MOCK_DIR: tmp, DOCKBASE_INSTALL_DIR: target };
-  delete env.PORT; delete env.PANEL_PORT;
+  delete env.PORT; delete env.PANEL_PORT; delete env.DOCKER_HOST;
   return {
     target,
     run: (args = [], overrides = {}) => spawnSync('bash', [path.join(source, 'install.sh'), ...args], { encoding: 'utf8', env: { ...env, ...overrides } }),
     calls: () => fs.readFileSync(path.join(tmp, 'docker.log'), 'utf8').trim().split('\n'),
+    serviceCalls: () => fs.existsSync(path.join(tmp, 'service.log')) ? fs.readFileSync(path.join(tmp, 'service.log'), 'utf8').trim().split('\n') : [],
   };
 }
 
@@ -151,4 +162,27 @@ test('installer rejects invalid ports before invoking Docker', t => {
   const result = f.run(['--port', '65536']);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /PANEL_PORT must be a number/);
+});
+
+test('installer waits for a starting Docker daemon instead of failing immediately', t => {
+  const f = fixture(t, null);
+  const result = f.run([], { MOCK_INFO_FAILS: '2' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(f.calls().filter(x => x === 'info').length >= 3);
+  if (!fs.existsSync('/run/systemd/system')) {
+    assert.ok(f.serviceCalls().includes('service docker start'), 'should fall back to service docker start without systemd');
+  }
+});
+
+test('installer prints Docker daemon diagnostics when the daemon remains unreachable', t => {
+  const f = fixture(t, null);
+  const result = f.run([], { MOCK_INFO_FAILS: 'always' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Cannot connect to the Docker daemon/);
+  assert.match(result.stderr, /Docker is installed but the daemon is unavailable/);
+  if (fs.existsSync('/run/systemd/system')) {
+    assert.match(result.stderr, /systemctl (status docker|unmask docker)/);
+  } else {
+    assert.match(result.stderr, /service docker start/);
+  }
 });

@@ -126,9 +126,20 @@ ensure_tools() {
 }
 
 # --- Docker helpers -----------------------------------------------------------
+systemd_running() {
+  [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1
+}
+
 start_docker_service() {
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable --now docker >/dev/null 2>&1 || systemctl start docker >/dev/null 2>&1 || true
+  if [[ -n "${DOCKER_HOST:-}" && "${DOCKER_HOST}" != "unix:///var/run/docker.sock" ]]; then
+    return 0
+  fi
+  if systemd_running; then
+    if ! systemctl enable --now docker >/dev/null 2>&1; then
+      systemctl start containerd >/dev/null 2>&1 || true
+      systemctl enable --now docker.socket >/dev/null 2>&1 || true
+      systemctl start docker >/dev/null 2>&1 || true
+    fi
   elif command -v service >/dev/null 2>&1; then
     service docker start >/dev/null 2>&1 || true
   fi
@@ -136,6 +147,53 @@ start_docker_service() {
 
 docker_ready() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 docker_server_version() { docker version --format '{{.Server.Version}}' 2>/dev/null || true; }
+
+wait_for_docker() {
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    docker_ready && return 0
+    sleep 2
+    if (( attempt == 3 )); then
+      start_docker_service
+    fi
+  done
+  docker_ready
+}
+
+diagnose_docker_failure() {
+  local info_err="" error_lines="" load_state="" socket_state=""
+  info_err="$(docker info 2>&1 || true)"
+  if [[ -n "$info_err" ]]; then
+    error_lines="$(printf '%s\n' "$info_err" | grep -iE 'cannot connect|failed to connect|error|permission denied|no such file|is the docker daemon running' | head -n 2 || true)"
+    [[ -n "$error_lines" ]] || error_lines="$(printf '%s\n' "$info_err" | tail -n 3 || true)"
+    warn "Docker error: $(printf '%s' "$error_lines" | tr '\n' ' ' | sed 's/  */ /g')"
+  fi
+  if [[ -n "${DOCKER_HOST:-}" ]]; then
+    warn "DOCKER_HOST is set to ${DOCKER_HOST}. Ensure that daemon is running, or unset DOCKER_HOST to use the local Docker Engine."
+  elif [[ -e /var/run/docker.sock && ! -S /var/run/docker.sock ]]; then
+    warn '/var/run/docker.sock exists but is not a Unix socket. Remove the stray file or directory, then restart Docker.'
+  elif [[ ! -S /var/run/docker.sock ]]; then
+    if [[ -S /run/docker.sock ]]; then
+      warn '/run/docker.sock exists, but /var/run/docker.sock is missing. Create the symlink or set DOCKER_HOST=unix:///run/docker.sock.'
+    else
+      warn '/var/run/docker.sock was not found. The Docker daemon is not listening on the default socket.'
+    fi
+  fi
+  if ! command -v dockerd >/dev/null 2>&1 && [[ -z "${DOCKER_HOST:-}" ]]; then
+    warn 'dockerd was not found on PATH; only the Docker CLI may be installed. Install Docker Engine (docker-ce or docker.io) and retry.'
+  fi
+  if systemd_running; then
+    load_state="$(systemctl show -p LoadState --value docker.service 2>/dev/null || true)"
+    socket_state="$(systemctl show -p LoadState --value docker.socket 2>/dev/null || true)"
+    if [[ "$load_state" == masked || "$socket_state" == masked ]]; then
+      warn 'Docker systemd unit is masked. Run: sudo systemctl unmask docker.service docker.socket && sudo systemctl enable --now docker'
+    else
+      warn 'Check the service status with: sudo systemctl status docker --no-pager && sudo journalctl -u docker -n 50 --no-pager'
+    fi
+  else
+    warn 'systemd is not running in this environment. Start Docker manually (for example: sudo service docker start), or run this installer on a standard Ubuntu/Debian VPS (not inside an unprivileged container, Render, or Railway).'
+  fi
+}
 
 ensure_panel_owned() {
   local panel_owner panel_mounts
@@ -172,7 +230,7 @@ try_convenience_script() {
   if curl -fsSL --retry 2 --max-time 120 https://get.docker.com -o "$tmp_dir/get-docker.sh" 2>/dev/null \
     && sh "$tmp_dir/get-docker.sh"; then
     start_docker_service
-    docker_ready && return 0
+    wait_for_docker && return 0
   fi
   warn 'get.docker.com could not install Docker on this release. Falling back to Docker'"'"'s APT repository.'
   return 1
@@ -213,12 +271,9 @@ try_docker_repository() {
   apt_install docker-buildx-plugin || true
   start_docker_service
   # On very old releases the daemon and CLI can start a few seconds apart.
-  local attempt
-  for attempt in 1 2 3 4 5 6; do
-    docker_ready && return 0
-    sleep 2
-    start_docker_service
-  done
+  if wait_for_docker; then
+    return 0
+  fi
   warn 'Docker packages were installed but the daemon did not start. Check "systemctl status docker" or /var/log/upstart/docker.log.'
   return 1
 }
@@ -228,7 +283,7 @@ try_distro_packages() {
   ensure_apt_works || return 1
   apt_install docker.io || return 1
   start_docker_service
-  docker_ready && return 0
+  wait_for_docker && return 0
   warn 'The distribution Docker package installed but the daemon did not start.'
   return 1
 }
@@ -327,11 +382,20 @@ fi
 if ! command -v docker >/dev/null 2>&1; then
   docker_installed_by_dockbase=1
   printf '\nInstalling Docker Engine...\n'
-  install_docker || fail "Could not install Docker Engine on ${PRETTY_NAME:-this system}. The distribution's own package (Docker 1.13) is too old for the panel. Install Docker Engine 17.03 or newer from download.docker.com, then run this installer again."
+  if ! install_docker; then
+    if command -v docker >/dev/null 2>&1; then
+      diagnose_docker_failure
+    fi
+    fail "Could not install Docker Engine on ${PRETTY_NAME:-this system}. The distribution's own package (Docker 1.13) is too old for the panel. Install Docker Engine 17.03 or newer from download.docker.com, then run this installer again."
+  fi
 else
   start_docker_service
+  wait_for_docker || true
 fi
-docker_ready || fail 'Docker is installed but the daemon is unavailable. Start Docker and run this installer again.'
+if ! docker_ready; then
+  diagnose_docker_failure
+  fail 'Docker is installed but the daemon is unavailable. Start Docker and run this installer again.'
+fi
 
 docker_version="$(docker_server_version)"
 if [[ -n "$docker_version" ]] && ! version_ge "$docker_version" "$MIN_DOCKER_VERSION"; then

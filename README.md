@@ -100,7 +100,13 @@ sudo /opt/dockbase/install.sh --replace-existing-panel
 
 For a one-command install/update, add `--replace-existing-panel` to the installer arguments, for example: `curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash -s -- --replace-existing-panel`. Do not use this option if you are unsure what the existing container is; rename or remove an unrelated container yourself only after inspecting it.
 
-If the installer stops with a Docker daemon error such as `connect: no such file or directory` for `/var/run/docker.sock`, Docker is not running. Start it with `sudo systemctl start docker` (or `sudo service docker start`), confirm `sudo docker info` succeeds, then run the install command again.
+If the installer or panel reports a Docker daemon error such as `Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?` or `connect: no such file or directory`, Docker is not running or its socket is not accessible:
+
+- **Ubuntu/Debian VPS (systemd):** run `sudo systemctl enable --now docker.socket docker` (if masked, first run `sudo systemctl unmask docker.service docker.socket`). If it still fails, inspect `sudo systemctl status docker --no-pager` and `sudo journalctl -u docker -n 50 --no-pager`.
+- **Non-systemd environments:** run `sudo service docker start`.
+- **Verify:** confirm `sudo docker info` succeeds, then re-run the installer.
+- **Panel container running:** confirm `/var/run/docker.sock` is mounted as a Unix socket (not a stray directory) with `ls -l /var/run/docker.sock`. If Docker was restarted with `live-restore` enabled, restart the panel container with `sudo docker restart dockbase-panel`.
+- **Hosted previews (Render/Railway):** these platforms do not expose a host Docker socket; deploy on an Ubuntu/Debian VPS for a fully functional panel.
 
 ### Troubleshooting a VPS or Oracle Cloud installation
 
