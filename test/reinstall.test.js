@@ -80,6 +80,7 @@ case "$1" in
   rm) rm -f "$MOCK_DIR/owner" "$MOCK_DIR/mounts" ;;
   run) echo 'true|<no value>|dockbase-panel:latest' > "$MOCK_DIR/owner" ;;
   exec) [[ "\${MOCK_HEALTH:-ok}" == ok ]] ;;
+  logs) echo 'Database panel listening on http://0.0.0.0:3000' ;;
   build|volume) exit 0 ;;
   *) echo 'unexpected docker call' >&2; exit 1 ;;
 esac
@@ -123,6 +124,21 @@ test('installer reports a restarting panel instead of claiming it is ready', t =
   assert.match(result.stderr, /docker logs --tail 100 dockbase-panel/);
   assert.equal(f.calls().filter(x => x.startsWith('exec ')).length, 30);
   assert.ok(!f.calls().some(x => x.startsWith('volume rm')));
+});
+
+test('installer prints the container logs and exit-code-255 guidance on startup failure', t => {
+  // Exit code 255 leaves .State.Error empty, so the container's own output is
+  // the only place the startup error can appear. The installer must show it
+  // instead of only suggesting a second command, and must explain that 255 is
+  // a lost exit status from the container runtime, not an application error.
+  const f = fixture(t, null);
+  const result = f.run([], { MOCK_HEALTH: 'fail' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Container output \(docker logs --tail 100 dockbase-panel\)/);
+  assert.match(result.stderr, /Database panel listening on http:\/\/0\.0\.0\.0:3000/);
+  assert.ok(f.calls().includes('logs --tail 100 dockbase-panel'), 'docker logs should be invoked');
+  assert.match(result.stderr, /Exit code 255 means Docker lost track/);
+  assert.match(result.stderr, /journalctl -u containerd/);
 });
 
 test('reinstall refuses to remove an unrelated container', t => {

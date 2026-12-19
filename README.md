@@ -110,13 +110,16 @@ If the installer or panel reports a Docker daemon error such as `Cannot connect 
 
 ### Troubleshooting a VPS or Oracle Cloud installation
 
-A container in `Restarting` state cannot serve the panel. Check the actual startup error first; exit code 255 alone does not identify its cause:
+A container in `Restarting` state cannot serve the panel. The installer prints the container's output and state automatically when startup fails; you can also check them yourself. Exit code 255 alone does not identify its cause: it means Docker lost track of how the container exited (a container runtime/shim failure, often after a daemon restart, low disk space, or low memory), not that the panel application returned an error:
 
 ```sh
 sudo docker ps -a --filter name=dockbase-panel
 sudo docker logs --tail 100 dockbase-panel
 sudo docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' dockbase-panel
 sudo docker port dockbase-panel
+df -h && free -m
+sudo journalctl -u docker -n 50 --no-pager
+sudo journalctl -u containerd -n 50 --no-pager
 ```
 
 If the container is running, test the published port on the VPS (replace `5445` with your chosen port):

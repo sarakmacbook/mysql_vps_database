@@ -503,7 +503,18 @@ for attempt in {1..30}; do
 done
 if (( ! panel_ready )); then
   warn 'The panel did not become healthy; it may have exited or be restarting.'
-  docker inspect --type container --format 'Panel status: {{.State.Status}}, exit code: {{.State.ExitCode}}, OOM killed: {{.State.OOMKilled}}, runtime error: {{.State.Error}}' dockbase-panel >&2 || true
+  panel_state="$(docker inspect --type container --format 'Panel status: {{.State.Status}}, exit code: {{.State.ExitCode}}, OOM killed: {{.State.OOMKilled}}, runtime error: {{.State.Error}}' dockbase-panel 2>&1 || true)"
+  printf '%s\n' "$panel_state" >&2
+  # For failures such as exit code 255 the runtime error field is empty and the
+  # only place the startup error appears is the container's own output, so show
+  # it here instead of making the user run a second command to find it.
+  warn 'Container output (docker logs --tail 100 dockbase-panel):'
+  if ! docker logs --tail 100 dockbase-panel >&2; then
+    warn 'Could not read the container logs.'
+  fi
+  if [[ "$panel_state" == *'exit code: 255'* ]]; then
+    warn 'Exit code 255 means Docker lost track of how the container exited (a container runtime/shim failure), not an application error. Check host resources and runtime logs: df -h, free -m, sudo journalctl -u docker -n 50 --no-pager, sudo journalctl -u containerd -n 50 --no-pager.'
+  fi
   warn 'Inspect the startup error with: sudo docker logs --tail 100 dockbase-panel'
   fail 'Panel startup failed. Existing database and panel volumes have not been removed.'
 fi
