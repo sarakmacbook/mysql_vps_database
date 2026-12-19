@@ -481,7 +481,7 @@ docker run -d --name dockbase-panel --restart unless-stopped \
   --publish "${PANEL_PORT}:3000" \
   --volume /var/run/docker.sock:/var/run/docker.sock \
   --volume dockbase-panel-config:/app/state \
-  --init --security-opt no-new-privileges:true \
+  --security-opt no-new-privileges:true \
   --label dockbase.managed=true \
   dockbase-panel:latest >/dev/null
 

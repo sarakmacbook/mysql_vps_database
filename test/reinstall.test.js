@@ -117,7 +117,10 @@ test('reinstall migrates Compose once and retains config, then replaces the same
   for (let i = 0; i < 2; i++) {
     assert.ok(stopIndices[i] < removeIndices[i] && removeIndices[i] < startIndices[i], 'existing panel should stop, be removed, then start');
   }
-  assert.ok(calls.filter(x => x.startsWith('run ')).every(x => x.includes('--publish 4400:3000') && x.includes('dockbase-panel-config:/app/state') && x.includes('--env PORT=3000')));
+  const runCalls = calls.filter(x => x.startsWith('run '));
+  assert.ok(runCalls.every(x => x.includes('--publish 4400:3000') && x.includes('dockbase-panel-config:/app/state') && x.includes('--env PORT=3000')));
+  assert.ok(runCalls.every(x => !x.includes('--init')), 'avoid Docker init shim failures on restricted VPS runtimes');
+  assert.doesNotMatch(fs.readFileSync(path.join(repo, 'compose.yaml'), 'utf8'), /init:\s*true/);
   assert.ok(!calls.some(x => x.startsWith('compose ') || x.startsWith('volume rm')));
   assert.match(fs.readFileSync(path.join(f.target, '.env'), 'utf8'), /PANEL_PORT=4400\nPANEL_TOKEN=existing-token/);
   assert.match(fs.readFileSync(path.join(f.target, '.dockbase-install-state'), 'utf8'), /DOCKER_INSTALLED_BY_DOCKBASE=1\nPANEL_RUN_METHOD=docker/);
