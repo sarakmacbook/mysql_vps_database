@@ -42,9 +42,40 @@ case "$1" in
     exit 0 ;;
   version) echo 25.0.0 ;;
   inspect)
-    [[ -f "$MOCK_DIR/owner" ]] || exit 1
-    if [[ "\${2:-}" == --format ]]; then
-      if [[ "$3" == *'.State.Status'* ]]; then echo 'Panel status: restarting, exit code: 255, OOM killed: false, runtime error:'; elif [[ "$3" == *'Mounts'* ]]; then [[ -f "$MOCK_DIR/mounts" ]] && cat "$MOCK_DIR/mounts"; :; else cat "$MOCK_DIR/owner"; fi
+    shift
+    type=""
+    fmt=""
+    while (( $# )); do
+      case "$1" in
+        --type) type="$2"; shift 2 ;;
+        --format) fmt="$2"; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    if [[ -f "$MOCK_DIR/owner" ]]; then
+      if [[ -n "$fmt" ]]; then
+        if [[ "$fmt" == *'.State.Status'* ]]; then
+          echo 'Panel status: restarting, exit code: 255, OOM killed: false, runtime error:'
+        elif [[ "$fmt" == *'Mounts'* ]]; then
+          if [[ "\${MOCK_MISSING_MOUNTS:-0}" == 1 ]]; then
+            echo 'template parsing error: template: :1:8: executing "" at <.Mounts>: map has no entry for key "Mounts"' >&2
+            exit 1
+          fi
+          [[ -f "$MOCK_DIR/mounts" ]] && cat "$MOCK_DIR/mounts"; :
+        else
+          cat "$MOCK_DIR/owner"
+        fi
+      fi
+    elif [[ "\${MOCK_IMAGE_ONLY:-0}" == 1 && "$type" != "container" ]]; then
+      if [[ -n "$fmt" ]]; then
+        if [[ "$fmt" == *'Mounts'* ]]; then
+          echo 'template parsing error: template: :1:8: executing "" at <.Mounts>: map has no entry for key "Mounts"' >&2
+          exit 1
+        fi
+        echo '<no value>|<no value>|'
+      fi
+    else
+      exit 1
     fi ;;
   rm) rm -f "$MOCK_DIR/owner" "$MOCK_DIR/mounts" ;;
   run) echo 'true|<no value>|dockbase-panel:latest' > "$MOCK_DIR/owner" ;;
@@ -185,4 +216,23 @@ test('installer prints Docker daemon diagnostics when the daemon remains unreach
   } else {
     assert.match(result.stderr, /service docker start/);
   }
+});
+
+test('installer ignores a dockbase-panel image when no container exists', t => {
+  const f = fixture(t, null);
+  const result = f.run([], { MOCK_IMAGE_ONLY: '1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /template parsing error/);
+  const calls = f.calls();
+  assert.ok(calls.filter(x => x.startsWith('inspect ')).every(x => x.includes('--type container')));
+  assert.ok(!calls.includes('rm -f dockbase-panel'));
+  assert.ok(calls.some(x => x.startsWith('run -d --name dockbase-panel ')));
+});
+
+test('installer handles a container inspect response missing Mounts without a template error', t => {
+  const f = fixture(t, '<no value>|<no value>|other:latest');
+  const result = f.run([], { MOCK_MISSING_MOUNTS: '1' });
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.stderr, /template parsing error/);
+  assert.match(result.stderr, /does not appear to be managed by Dockbase/);
 });

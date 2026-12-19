@@ -197,12 +197,12 @@ diagnose_docker_failure() {
 
 ensure_panel_owned() {
   local panel_owner panel_mounts
-  if docker inspect dockbase-panel >/dev/null 2>&1; then
+  if docker inspect --type container dockbase-panel >/dev/null 2>&1; then
     if (( replace_existing_panel )); then
       return 0
     fi
-    panel_owner="$(docker inspect --format '{{index .Config.Labels "dockbase.managed"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Config.Image}}' dockbase-panel)"
-    panel_mounts="$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' dockbase-panel)"
+    panel_owner="$(docker inspect --type container --format '{{index .Config.Labels "dockbase.managed"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Config.Image}}' dockbase-panel)"
+    panel_mounts="$(docker inspect --type container --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' dockbase-panel 2>/dev/null || true)"
     # A `dockbase-panel` container is ours when it carries our managed label, was
     # started by Docker Compose (service name `panel`), runs our own
     # `dockbase-panel:latest` image, or mounts our dedicated panel-state volume
@@ -217,7 +217,7 @@ ensure_panel_owned() {
     case "$panel_mounts" in
       *dockbase-panel-config*) return 0 ;;
     esac
-    fail 'A container named dockbase-panel already exists but does not appear to be managed by Dockbase. If it is an old Dockbase panel, rerun with --replace-existing-panel (this removes only that container and preserves Docker volumes). Otherwise inspect it with: sudo docker inspect dockbase-panel. Rename or remove it yourself before continuing.'
+    fail 'A container named dockbase-panel already exists but does not appear to be managed by Dockbase. If it is an old Dockbase panel, rerun with --replace-existing-panel (this removes only that container and preserves Docker volumes). Otherwise inspect it with: sudo docker inspect --type container dockbase-panel. Rename or remove it yourself before continuing.'
   fi
 }
 
@@ -462,7 +462,7 @@ chmod 600 "$INSTALL_DIR/.env"
 printf '\nBuilding and starting the panel with Docker...\n'
 docker build -t dockbase-panel:latest "$INSTALL_DIR"
 docker volume create --label database-panel.managed=true dockbase-panel-config >/dev/null
-if docker inspect dockbase-panel >/dev/null 2>&1; then
+if docker inspect --type container dockbase-panel >/dev/null 2>&1; then
   ensure_panel_owned
   if (( replace_existing_panel )); then
     warn 'Explicit replacement enabled: removing only the container named dockbase-panel. Docker volumes and other containers will be kept.'
@@ -503,7 +503,7 @@ for attempt in {1..30}; do
 done
 if (( ! panel_ready )); then
   warn 'The panel did not become healthy; it may have exited or be restarting.'
-  docker inspect --format 'Panel status: {{.State.Status}}, exit code: {{.State.ExitCode}}, OOM killed: {{.State.OOMKilled}}, runtime error: {{.State.Error}}' dockbase-panel >&2 || true
+  docker inspect --type container --format 'Panel status: {{.State.Status}}, exit code: {{.State.ExitCode}}, OOM killed: {{.State.OOMKilled}}, runtime error: {{.State.Error}}' dockbase-panel >&2 || true
   warn 'Inspect the startup error with: sudo docker logs --tail 100 dockbase-panel'
   fail 'Panel startup failed. Existing database and panel volumes have not been removed.'
 fi

@@ -150,13 +150,13 @@ if (( docker_ready )); then
   for container in "${managed_containers[@]}"; do
     while IFS= read -r volume; do
       [[ -n "$volume" ]] && add_volume "$volume"
-    done < <(docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' "$container" 2>/dev/null || true)
+    done < <(docker inspect --type container --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' "$container" 2>/dev/null || true)
   done
   # Volumes carry the managed label too, so data left behind by removed containers is found as well.
   while IFS= read -r volume; do
     [[ -n "$volume" ]] && add_volume "$volume"
   done < <(docker volume ls -q --filter label=database-panel.managed=true 2>/dev/null || true)
-  if docker inspect "$PANEL_CONTAINER" >/dev/null 2>&1; then
+  if docker inspect --type container "$PANEL_CONTAINER" >/dev/null 2>&1; then
     panel_present=1
   else
     # Installs without Docker Compose start the panel with `docker run --label dockbase.managed=true`.
