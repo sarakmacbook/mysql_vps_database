@@ -213,32 +213,49 @@ test('installations list parses docker ps output', async () => {
   });
 });
 
-test('installations list maps a failing Docker daemon to 502', async () => {
+test('installations list maps a failing Docker daemon to 502 with actionable guidance', async () => {
   const brokenTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dockbase-broken-docker-test-'));
   const fakeDocker = path.join(brokenTmp, 'docker');
   fs.writeFileSync(fakeDocker, `#!/usr/bin/env bash
-echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2
+case "\${MOCK_ERR:-conn}" in
+  perm) echo 'failed to connect to the docker API at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: permission denied' >&2 ;;
+  *) echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2 ;;
+esac
 exit 1
 `);
   fs.chmodSync(fakeDocker, 0o755);
-  const port = 18500 + Math.floor(Math.random() * 400);
-  const brokenBase = `http://127.0.0.1:${port}`;
-  const brokenServer = spawn(process.execPath, ['server.js'], {
-    env: { ...process.env, PORT: String(port), PANEL_TOKEN: key, PATH: `${brokenTmp}:${process.env.PATH}` },
-    stdio: 'ignore',
-  });
+
+  const cases = [
+    { name: 'default socket', env: {}, match: /Cannot connect to the Docker daemon[\s\S]*(Start Docker|docker\.sock)/i },
+    { name: 'DOCKER_HOST without leaking value', env: { DOCKER_HOST: 'tcp://internal-secret:2375' }, match: /DOCKER_HOST/, notMatch: /internal-secret:2375/ },
+    { name: 'permission denied', env: { MOCK_ERR: 'perm' }, match: /permissions/i, notMatch: /Start Docker/ },
+  ];
+
   try {
-    let up = false;
-    for (let i = 0; i < 50 && !up; i++) {
-      try { up = (await fetch(`${brokenBase}/api/health`)).ok; } catch {}
-      if (!up) await new Promise(resolve => setTimeout(resolve, 100));
+    for (let idx = 0; idx < cases.length; idx++) {
+      const tc = cases[idx];
+      const port = 18500 + idx * 50 + Math.floor(Math.random() * 40);
+      const brokenBase = `http://127.0.0.1:${port}`;
+      const env = { ...process.env, PORT: String(port), PANEL_TOKEN: key, PATH: `${brokenTmp}:${process.env.PATH}`, ...tc.env };
+      if (!('DOCKER_HOST' in tc.env)) delete env.DOCKER_HOST;
+      const brokenServer = spawn(process.execPath, ['server.js'], { env, stdio: 'ignore' });
+      try {
+        let up = false;
+        for (let i = 0; i < 50 && !up; i++) {
+          try { up = (await fetch(`${brokenBase}/api/health`)).ok; } catch {}
+          if (!up) await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        assert.equal(up, true, `${tc.name}: server did not start`);
+        const response = await fetch(`${brokenBase}/api/installations`, { headers: { authorization: `Bearer ${key}` } });
+        assert.equal(response.status, 502, tc.name);
+        const body = await response.json();
+        assert.match(body.error, tc.match, tc.name);
+        if (tc.notMatch) assert.doesNotMatch(body.error, tc.notMatch, tc.name);
+      } finally {
+        brokenServer.kill('SIGTERM');
+      }
     }
-    assert.equal(up, true, 'broken-docker server did not start');
-    const response = await fetch(`${brokenBase}/api/installations`, { headers: { authorization: `Bearer ${key}` } });
-    assert.equal(response.status, 502);
-    assert.match((await response.json()).error, /Cannot connect to the Docker daemon/);
   } finally {
-    brokenServer.kill('SIGTERM');
     fs.rmSync(brokenTmp, { recursive: true, force: true });
   }
 });

@@ -52,7 +52,8 @@ async function refreshInstallations() {
     $('#engine-status').textContent = 'Connected · local engine';
   } catch (error) {
     $('#engine-status').textContent = 'Docker unavailable';
-    if (error.message !== 'Invalid panel access key.') toast(error.message);
+    const isDockerConn = /cannot connect to the docker daemon|failed to connect to the docker api|is the docker daemon running|docker\.sock/i.test(error.message);
+    if (error.message !== 'Invalid panel access key.') toast(isDockerConn ? 'Couldn’t reach the Docker daemon.' : error.message);
     renderInstallations(error.message);
   }
   schedulePoll();
@@ -63,7 +64,9 @@ function renderInstallations(error = '') {
   $('#running-count').textContent = `(${state.installations.filter(item => item.state === 'running').length})`;
   if (error) {
     $('#empty-state').classList.add('hidden');
-    list.innerHTML = `<div class="empty-state"><h3>Couldn’t reach Docker.</h3><p>${escapeHtml(error)} Check that Docker is installed and running.</p><button class="outline-btn" id="retry-docker">Try again <span>→</span></button></div>`;
+    const isDockerConn = /cannot connect to the docker daemon|failed to connect to the docker api|is the docker daemon running|docker\.sock/i.test(error);
+    const suffix = isDockerConn ? '' : ' Check that Docker is installed and running.';
+    list.innerHTML = `<div class="empty-state"><h3>Couldn’t reach Docker.</h3><p>${escapeHtml(error)}${suffix}</p><button class="outline-btn" id="retry-docker">Try again <span>→</span></button></div>`;
     $('#retry-docker').onclick = refreshInstallations;
     return;
   }

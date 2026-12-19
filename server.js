@@ -128,6 +128,29 @@ function json(res, code, data) {
   });
   res.end(payload);
 }
+const DOCKER_CONN_RE = /cannot connect to the docker daemon|failed to connect to the docker api|is the docker daemon running\?|dial unix .*docker\.sock/i;
+function dockerConnectionError(message) {
+  const sockLabel = process.env.DOCKER_HOST ? 'the Docker socket' : '/var/run/docker.sock';
+  if (/permission denied/i.test(message)) {
+    return `${message} Check permissions on ${sockLabel} (run as root, add the user to the docker group, or ensure the container can access the socket).`;
+  }
+  if (process.env.DOCKER_HOST) {
+    return `${message} Verify that the Docker daemon configured by DOCKER_HOST is running and reachable.`;
+  }
+  const sockPath = '/var/run/docker.sock';
+  try {
+    const stat = fs.statSync(sockPath);
+    if (!stat.isSocket()) {
+      return `${message} ${sockPath} exists but is not a Unix socket; remove the stray file or directory and restart Docker and the panel.`;
+    }
+    return `${message} Start Docker on the host (sudo systemctl enable --now docker or sudo service docker start), verify "sudo docker info", and restart the panel if Docker was restarted.`;
+  } catch (err) {
+    if (err && err.code === 'EACCES') {
+      return `${message} Cannot access ${sockPath} due to permissions; check socket ownership and container privileges.`;
+    }
+    return `${message} Start Docker on the host (sudo systemctl enable --now docker or sudo service docker start) and ensure ${sockPath} is mounted (hosted previews like Render/Railway do not provide a Docker socket).`;
+  }
+}
 function docker(args, timeout = 120000) {
   return new Promise((resolve, reject) => {
     const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -151,6 +174,7 @@ function docker(args, timeout = 120000) {
         // Name/port conflicts are client errors, everything else is a Docker problem.
         if (/already in use|already allocated|is already in use/i.test(message)) reject(new HttpError(409, message));
         else if (/no such container|no such (volume|image|network)/i.test(message)) reject(new HttpError(404, message));
+        else if (DOCKER_CONN_RE.test(message)) reject(new HttpError(502, dockerConnectionError(message)));
         else reject(new HttpError(502, message));
       }
     });
