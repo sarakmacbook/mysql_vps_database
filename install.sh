@@ -517,6 +517,10 @@ if (( ! panel_ready )); then
   if ! docker logs --tail 100 dockbase-panel >&2; then
     warn 'Could not read the container logs.'
   fi
+  if docker logs --tail 100 dockbase-panel 2>&1 | grep -qE 'exec /usr/local/bin/node: operation not permitted|exec /usr/local/bin/node: permission denied'; then
+    warn 'Docker could not execute the Node binary inside the image; Dockbase has not started. This is a host Docker/container-runtime or filesystem issue, not a panel key/configuration issue. On Ubuntu 16.04, the bundled Docker may be too old for current images; upgrade Docker Engine and containerd, or preferably upgrade Ubuntu to a supported LTS release, then rerun the installer.'
+    warn 'Collect diagnostics with: sudo docker version; sudo docker info; uname -a; df -h; sudo journalctl -u docker -n 100 --no-pager; sudo journalctl -u containerd -n 100 --no-pager'
+  fi
   if [[ "$panel_state" == *'exit code: 255'* ]]; then
     warn 'Exit code 255 means Docker lost track of how the container exited (a container runtime/shim failure), not an application error. Check host resources and runtime logs: df -h, free -m, sudo journalctl -u docker -n 50 --no-pager, sudo journalctl -u containerd -n 50 --no-pager.'
   fi
