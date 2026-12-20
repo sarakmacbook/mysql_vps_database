@@ -40,7 +40,7 @@ case "$1" in
       exit 1
     fi
     exit 0 ;;
-  version) echo 25.0.0 ;;
+  version) echo "\${MOCK_DOCKER_VERSION:-25.0.0}" ;;
   inspect)
     shift
     type=""
@@ -89,6 +89,7 @@ esac
   fs.writeFileSync(path.join(bin, 'docker'), docker, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\nprintf "systemctl %s\\n" "$*" >> "$MOCK_DIR/service.log"\nexit 0\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'service'), '#!/bin/sh\nprintf "service %s\\n" "$*" >> "$MOCK_DIR/service.log"\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'apt-get'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'curl'), '#!/bin/sh\necho 192.0.2.1\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, MOCK_DIR: tmp, DOCKBASE_INSTALL_DIR: target };
@@ -124,6 +125,16 @@ test('reinstall migrates Compose once and retains config, then replaces the same
   assert.ok(!calls.some(x => x.startsWith('compose ') || x.startsWith('volume rm')));
   assert.match(fs.readFileSync(path.join(f.target, '.env'), 'utf8'), /PANEL_PORT=4400\nPANEL_TOKEN=existing-token/);
   assert.match(fs.readFileSync(path.join(f.target, '.dockbase-install-state'), 'utf8'), /DOCKER_INSTALLED_BY_DOCKBASE=1\nPANEL_RUN_METHOD=docker/);
+});
+
+test('installer upgrades or rejects Docker engines below the panel runtime minimum before building', t => {
+  const f = fixture(t, null);
+  const result = f.run([], { MOCK_DOCKER_VERSION: '19.03.15' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /older than the required 20\.10; trying to upgrade Docker Engine/);
+  assert.match(result.stderr, /requires 20\.10 or newer/);
+  assert.doesNotMatch(f.calls().join('\n'), /^(build|run) /m, 'must not build or start the panel on an unsupported engine');
+  assert.doesNotMatch(result.stdout, /Dockbase is ready/);
 });
 
 test('installer reports a restarting panel instead of claiming it is ready', t => {

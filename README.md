@@ -64,7 +64,7 @@ Each database gets a named Docker volume and `unless-stopped` restart policy. Th
 
 ## VPS installer details
 
-The command above supports **Ubuntu 16.04 or newer** and **Debian 9 or newer**. It installs Docker Engine if needed, downloads Dockbase, builds the panel container, and starts it:
+The installer supports **Ubuntu 16.04 or newer** and **Debian 9 or newer**, but Dockbase requires Docker Engine **20.10 or newer**. On end-of-life OS releases, that engine may no longer be available; the installer will stop rather than create a panel that repeatedly restarts. Use a currently supported Ubuntu or Debian release if Docker cannot be upgraded.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.py | sudo python3 -
@@ -140,12 +140,12 @@ Existing installs keep their configured `PANEL_TOKEN` for compatibility. If you 
 
 The installer adapts to end-of-life and older releases:
 
-- **Docker:** it first tries the official `get.docker.com` script. If that refuses the release, it adds Docker's APT repository for the release codename and installs `docker-ce`; if Docker publishes no packages for that codename any more, it falls back to the distribution's `docker.io` package. Existing Docker older than 17.03 is upgraded when possible.
+- **Docker:** it first tries the official `get.docker.com` script. If that refuses the release, it adds Docker's APT repository for the release codename. The panel requires Docker Engine **20.10 or newer**; older engines are upgraded when possible, and installation stops with an actionable error if the requirement is not met.
 - **APT:** if `apt-get update` fails (expired release files), Ubuntu sources are switched to `old-releases.ubuntu.com`, with a `*.dockbase-backup` copy of each file kept next to it.
 - **No Compose needed:** the installer runs the single panel container directly with Docker.
-- **Old Docker:** volumes are labeled with `docker volume create --label` (available since Docker 1.13) instead of the `--mount ...,volume-label=` option (Docker 18.09+), so the complete uninstall works on old engines too. Engine 1.13 (the default `docker.io` on 16.04) still cannot run the panel; the installer then asks you to install a newer Docker.
+- **Volume labels:** volumes use `docker volume create --label` rather than the newer `--mount ...,volume-label=` option. This keeps volume management compatible across supported Docker Engines; engines older than 20.10 are rejected for runtime compatibility.
 
-Ubuntu 16.04, 18.04, and 20.04 standard support has ended, so treat these paths as best-effort, not a guarantee of upstream package availability. The main limit is Docker itself: Ubuntu 16.04's newest available engine is 19.03, and Docker Hub now publishes many official images only as OCI indexes, which very old engines may refuse to pull. If image pulls or the panel build fail on 16.04, the practical fix is to upgrade the operating system.
+Ubuntu 16.04, 18.04, and 20.04 standard support has ended, so treat these paths as best-effort, not a guarantee of upstream package availability. The panel requires Docker Engine 20.10 or newer: Ubuntu 16.04's newest available engine is 19.03, which is below that minimum, so that OS must be upgraded before installation. Do not delete Docker volumes while upgrading; they may contain existing database and panel data.
 
 ## Complete uninstall
 

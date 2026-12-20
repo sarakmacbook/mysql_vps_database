@@ -7,7 +7,10 @@ set -Eeuo pipefail
 
 REPO_TARBALL="https://codeload.github.com/sarakmacbook/mysql_vps/tar.gz/refs/heads/main"
 INSTALL_DIR="${DOCKBASE_INSTALL_DIR:-/opt/dockbase}"
-MIN_DOCKER_VERSION="17.03"
+# The panel uses current Node images and requires an Engine with modern OCI
+# image/runtime support. Older Engines can build the image but repeatedly fail
+# to start the container (often shown as exit code 255).
+MIN_DOCKER_VERSION="20.10"
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'Warning: %s\n' "$*" >&2; }
@@ -398,18 +401,18 @@ if ! docker_ready; then
 fi
 
 docker_version="$(docker_server_version)"
-if [[ -n "$docker_version" ]] && ! version_ge "$docker_version" "$MIN_DOCKER_VERSION"; then
-  warn "Docker ${docker_version} is older than ${MIN_DOCKER_VERSION} and cannot run the panel reliably; trying to upgrade it..."
-  if try_docker_repository; then
-    docker_version="$(docker_server_version)"
-  else
-    fail "Docker ${docker_version} is too old. Install Docker Engine 17.03 or newer from download.docker.com and run this installer again."
+[[ -n "$docker_version" ]] || fail 'Could not determine the Docker Engine version. Check "sudo docker version" and ensure the Docker daemon is reachable.'
+if ! version_ge "$docker_version" "$MIN_DOCKER_VERSION"; then
+  warn "Docker ${docker_version} is older than the required ${MIN_DOCKER_VERSION}; trying to upgrade Docker Engine..."
+  if ! try_convenience_script && ! try_docker_repository; then
+    warn 'Automatic Docker Engine upgrade failed. The panel image may build successfully on old engines but fail to start (for example, Restarting (255)).'
+  fi
+  docker_version="$(docker_server_version)"
+  if [[ -z "$docker_version" ]] || ! version_ge "$docker_version" "$MIN_DOCKER_VERSION"; then
+    fail "Docker Engine ${docker_version:-unknown} is too old; Dockbase requires ${MIN_DOCKER_VERSION} or newer. Upgrade Docker Engine, or move this VPS to a supported Ubuntu/Debian release, then rerun the installer. No panel or database volumes were removed."
   fi
 fi
-info "Using Docker ${docker_version:-unknown}."
-if [[ -n "$docker_version" ]] && ! version_ge "$docker_version" "20.10"; then
-  warn "Docker ${docker_version} is old. Current Docker Hub images may fail to pull on engines this old; if image pulls or the panel build fail, upgrade the operating system and Docker."
-fi
+info "Using Docker ${docker_version}."
 ensure_panel_owned
 
 # --- Install files ------------------------------------------------------------
