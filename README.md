@@ -1,6 +1,6 @@
 # Dockbase — self-hosted database panel
 
-[![CI](https://github.com/sarakmacbook/mysql_vps/actions/workflows/ci.yml/badge.svg)](https://github.com/sarakmacbook/mysql_vps/actions/workflows/ci.yml)
+[![CI](https://github.com/sarakmacbook/mysql_vps_database/actions/workflows/ci.yml/badge.svg)](https://github.com/sarakmacbook/mysql_vps_database/actions/workflows/ci.yml)
 
 Launch MySQL, PostgreSQL, MariaDB, MongoDB, or Redis from one web panel. Dockbase runs each database as a persistent Docker container, generates strong credentials, and gives you a ready-to-copy connection URL.
 
@@ -11,7 +11,7 @@ Launch MySQL, PostgreSQL, MariaDB, MongoDB, or Redis from one web panel. Dockbas
 On a fresh **Ubuntu or Debian VPS**, copy and run this single command:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.py | sudo python3 -
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.py | sudo python3 -
 ```
 
 No Git clone, npm install, or separate Docker Compose setup is needed. The installer sets up Docker if necessary, builds and starts Dockbase, and prints the panel URL.
@@ -67,21 +67,21 @@ Each database gets a named Docker volume and `unless-stopped` restart policy. Th
 The command above supports **Ubuntu 16.04 or newer** and **Debian 9 or newer**. It installs Docker Engine if needed, downloads Dockbase, builds the panel container, and starts it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.py | sudo python3 -
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.py | sudo python3 -
 ```
 
 Python 3's standard library is sufficient; no pip packages are required. The Python entry point runs the same Linux installer, preserving its Docker setup and OS compatibility behavior. To choose a different port or install directory, pass options after `-`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.py | sudo python3 - --port 8080 --install-dir /opt/dockbase
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.py | sudo python3 - --port 8080 --install-dir /opt/dockbase
 ```
 
 The shell installer is also available directly (no Python required):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.sh | sudo bash
 # Optional: add --port and/or --install-dir after bash -s --
-curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash -s -- --port 8080 --install-dir /opt/dockbase
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.sh | sudo bash -s -- --port 8080 --install-dir /opt/dockbase
 ```
 
 If you already have this repository checked out on the VPS, run `sudo python3 install.py` from its directory. This installs on an Ubuntu/Debian VPS. **It does not install Docker inside Railway or Render**; those platforms do not expose the Docker socket this panel needs.
@@ -98,7 +98,7 @@ sudo python3 /opt/dockbase/install.py --replace-existing-panel
 sudo /opt/dockbase/install.sh --replace-existing-panel
 ```
 
-For a one-command install/update, add `--replace-existing-panel` to the installer arguments, for example: `curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash -s -- --replace-existing-panel`. Do not use this option if you are unsure what the existing container is; rename or remove an unrelated container yourself only after inspecting it.
+For a one-command install/update, add `--replace-existing-panel` to the installer arguments, for example: `curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.sh | sudo bash -s -- --replace-existing-panel`. Do not use this option if you are unsure what the existing container is; rename or remove an unrelated container yourself only after inspecting it.
 
 If the installer or panel reports a Docker daemon error such as `Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?` or `connect: no such file or directory`, Docker is not running or its socket is not accessible:
 
@@ -113,7 +113,7 @@ If the installer or panel reports a Docker daemon error such as `Cannot connect 
 A container in `Restarting` state cannot serve the panel. The installer prints the container's output and state automatically when startup fails; you can also check them yourself. Exit code 255 alone does not identify its cause: it means Docker lost track of how the container exited (a container runtime/shim failure), not that the panel application returned an error. The panel image starts Node directly rather than using the base image's shell entrypoint. If logs say `exec /usr/local/bin/node: operation not permitted` (or `permission denied`), the Node process itself cannot be started by the host container runtime. Rebuilding the panel alone usually will not fix that: check Docker/containerd and host filesystem/runtime logs, and ensure `/var/lib/docker` is not on a `noexec` mount. Ubuntu 16.04 is end-of-life and its commonly available Docker Engine is too old for current container images; upgrade Docker Engine/containerd or, preferably, move to a supported Ubuntu LTS and reinstall. Get diagnostics with `sudo docker version`, `sudo docker info`, `uname -a`, `df -h`, `findmnt -no TARGET,OPTIONS /var/lib/docker`, `sudo journalctl -u docker -n 100 --no-pager`, and `sudo journalctl -u containerd -n 100 --no-pager`. Do not delete Docker volumes while troubleshooting; they contain the panel key and database data. For the separate `docker-entrypoint.sh: operation not permitted` error, update the panel image by rerunning the installer; that wrapper is bypassed in the current image:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.sh | sudo bash
 ```
 
 ```sh
@@ -158,7 +158,7 @@ sudo /opt/dockbase/uninstall.sh
 It asks for confirmation, then removes the panel container and image (found by name or its `dockbase.managed` label, so both the Compose and `docker run` install paths are covered), all database containers created by the panel, their data volumes, cached database images, and the `/opt/dockbase` directory (including the access key). Run it straight from GitHub if the directory is already gone:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/uninstall.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/uninstall.sh | sudo bash
 ```
 
 Options:
