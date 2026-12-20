@@ -110,7 +110,11 @@ If the installer or panel reports a Docker daemon error such as `Cannot connect 
 
 ### Troubleshooting a VPS or Oracle Cloud installation
 
-A container in `Restarting` state cannot serve the panel. The installer prints the container's output and state automatically when startup fails; you can also check them yourself. Exit code 255 alone does not identify its cause: it means Docker lost track of how the container exited (a container runtime/shim failure, often after a daemon restart, low disk space, or low memory), not that the panel application returned an error:
+A container in `Restarting` state cannot serve the panel. The installer prints the container's output and state automatically when startup fails; you can also check them yourself. Exit code 255 alone does not identify its cause: it means Docker lost track of how the container exited (a container runtime/shim failure, often after a daemon restart, low disk space, or low memory), not that the panel application returned an error. If the log specifically says `exec /usr/local/bin/docker-entrypoint.sh: operation not permitted`, the failure is in the Node base image's shell wrapper before Dockbase starts. The panel image now overrides that wrapper and starts Node directly. To apply this fix to an existing VPS, rerun the installer using an updated checkout (`sudo python3 install.py`) or the one-command installer after the update is available; it rebuilds/replaces only the panel container and preserves the panel config and database volumes:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps/main/install.sh | sudo bash
+```
 
 ```sh
 sudo docker ps -a --filter name=dockbase-panel
@@ -132,7 +136,7 @@ If the local health check succeeds but your browser cannot connect, check Ubuntu
 
 Existing installs keep their configured `PANEL_TOKEN` for compatibility. If you no longer have that key and want to use first-run setup instead, remove the `PANEL_TOKEN=...` line from `/opt/dockbase/.env` and rerun the installer. Only do this while the panel is reachable by trusted users; the first visitor to setup can claim the panel.
 
-### Older releases (Ubuntu 16.04, 20.04; Debian 9/10)
+### Older releases (Ubuntu 16.04, 18.04, 20.04; Debian 9/10)
 
 The installer adapts to end-of-life and older releases:
 
@@ -141,7 +145,7 @@ The installer adapts to end-of-life and older releases:
 - **No Compose needed:** the installer runs the single panel container directly with Docker.
 - **Old Docker:** volumes are labeled with `docker volume create --label` (available since Docker 1.13) instead of the `--mount ...,volume-label=` option (Docker 18.09+), so the complete uninstall works on old engines too. Engine 1.13 (the default `docker.io` on 16.04) still cannot run the panel; the installer then asks you to install a newer Docker.
 
-Ubuntu 16.04 and 20.04 standard support has ended, so treat these paths as best-effort, not a guarantee of upstream package availability. The main limit is Docker itself: Ubuntu 16.04's newest available engine is 19.03, and Docker Hub now publishes many official images only as OCI indexes, which very old engines may refuse to pull. If image pulls or the panel build fail on 16.04, the practical fix is to upgrade the operating system.
+Ubuntu 16.04, 18.04, and 20.04 standard support has ended, so treat these paths as best-effort, not a guarantee of upstream package availability. The main limit is Docker itself: Ubuntu 16.04's newest available engine is 19.03, and Docker Hub now publishes many official images only as OCI indexes, which very old engines may refuse to pull. If image pulls or the panel build fail on 16.04, the practical fix is to upgrade the operating system.
 
 ## Complete uninstall
 
