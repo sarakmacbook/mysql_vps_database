@@ -605,7 +605,7 @@ public_ip="$(detect_public_ip)"
 printf '\nDockbase is ready: http://%s:%s\n' "$public_ip" "$PANEL_PORT"
 printf 'Open the panel URL and create your access key during first-time setup.\n'
 printf 'Keep your key private. The panel can control Docker on this server.\n'
-printf 'Restrict database ports to trusted IPs in your VPS firewall.\n'
+printf 'Database ports are open to the public.\n'
 printf 'Installed at %s\n' "$INSTALL_DIR"
 printf 'Panel management: docker run\n'
 printf 'Update with the same command you used to install, or restart with: sudo %s/install.sh\n' "$INSTALL_DIR"
