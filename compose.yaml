@@ -15,6 +15,15 @@ services:
       - panel-config:/app/state
     security_opt:
       - no-new-privileges:true
+      # Ubuntu 16.04-20.04 hosts ship old libseccomp/AppArmor profiles that
+      # reject syscalls current images and runtimes use; the panel then dies
+      # before Node starts ("Restarting (255)", `exec /usr/local/bin/node:
+      # operation not permitted`). The panel already mounts the host Docker
+      # socket (root-equivalent), so unconfined profiles cost no real
+      # protection here and let the panel start on those hosts. The
+      # installer applies the same profiles only as an automatic retry.
+      - seccomp=unconfined
+      - apparmor=unconfined
 
 volumes:
   panel-config:

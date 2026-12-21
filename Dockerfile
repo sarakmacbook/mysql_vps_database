@@ -1,4 +1,11 @@
-FROM node:22-alpine
+# Pinned to the Alpine 3.20 series on purpose: the floating `node:22-alpine`
+# tag silently moves to newer Alpine/musl baselines whose images need newer
+# Docker/containerd/runc than Ubuntu 16.04-era hosts (Docker 20.10 from
+# Docker's frozen xenial repo, kernel 4.x) provide, which shows up as the
+# container dying before Node starts ("Restarting (255)"). Alpine 3.20's
+# older syscall baseline still runs there. Bump this deliberately, with a
+# smoke test on an old Docker host, rather than by following the float.
+FROM node:22-alpine3.20
 
 RUN apk add --no-cache docker-cli
 WORKDIR /app

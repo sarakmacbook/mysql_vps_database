@@ -79,8 +79,8 @@ case "$1" in
     fi ;;
   stop) [[ "\${MOCK_STOP_FAIL:-0}" != 1 ]] ;;
   rm) rm -f "$MOCK_DIR/owner" "$MOCK_DIR/mounts" ;;
-  run) echo 'true|<no value>|dockbase-panel:latest' > "$MOCK_DIR/owner" ;;
-  exec) [[ "\${MOCK_HEALTH:-ok}" == ok ]] ;;
+  run) case "$*" in *seccomp=unconfined*) touch "$MOCK_DIR/compat-panel" ;; esac; echo 'true|<no value>|dockbase-panel:latest' > "$MOCK_DIR/owner" ;;
+  exec) [[ "\${MOCK_HEALTH:-ok}" == ok ]] || { [[ "\${MOCK_HEALTH:-}" == compat-ok && -f "$MOCK_DIR/compat-panel" ]]; } ;;
   logs) echo 'Database panel listening on http://0.0.0.0:3000' ;;
   build|volume) exit 0 ;;
   *) echo 'unexpected docker call' >&2; exit 1 ;;
@@ -125,6 +125,28 @@ test('reinstall migrates Compose once and retains config, then replaces the same
   assert.ok(!calls.some(x => x.startsWith('compose ') || x.startsWith('volume rm')));
   assert.match(fs.readFileSync(path.join(f.target, '.env'), 'utf8'), /PANEL_PORT=4400\nPANEL_TOKEN=existing-token/);
   assert.match(fs.readFileSync(path.join(f.target, '.dockbase-install-state'), 'utf8'), /DOCKER_INSTALLED_BY_DOCKBASE=1\nPANEL_RUN_METHOD=docker/);
+  assert.match(fs.readFileSync(path.join(f.target, '.dockbase-install-state'), 'utf8'), /PANEL_COMPAT_MODE=0/);
+});
+
+test('installer retries a restarting panel with compatibility security profiles on old Docker hosts', t => {
+  // On Ubuntu 16.04-20.04 hosts the stock seccomp/AppArmor profiles can kill
+  // the container before Node starts (Restarting (255)). The default start
+  // never becomes healthy there, so the installer must remove it and retry
+  // once with compatibility profiles instead of leaving the restart loop.
+  const f = fixture(t, null);
+  const result = f.run([], { MOCK_HEALTH: 'compat-ok' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /started with compatibility security profiles/);
+  const calls = f.calls();
+  const runs = calls.filter(x => x.startsWith('run -d --name dockbase-panel '));
+  assert.equal(runs.length, 2);
+  assert.match(runs[0], /--security-opt no-new-privileges:true/);
+  assert.doesNotMatch(runs[0], /seccomp=unconfined/);
+  assert.match(runs[1], /--security-opt seccomp=unconfined/);
+  assert.doesNotMatch(runs[1], /no-new-privileges/);
+  assert.ok(calls.includes('rm -f dockbase-panel'), 'the restarting container is removed before the retry (volumes are kept)');
+  assert.ok(!calls.some(x => x.startsWith('volume rm')));
+  assert.match(fs.readFileSync(path.join(f.target, '.dockbase-install-state'), 'utf8'), /PANEL_COMPAT_MODE=1/);
 });
 
 test('installer upgrades or rejects Docker engines below the panel runtime minimum before building', t => {
@@ -144,7 +166,8 @@ test('installer reports a restarting panel instead of claiming it is ready', t =
   assert.doesNotMatch(result.stdout, /Dockbase is ready/);
   assert.match(result.stderr, /Panel status: restarting, exit code: 255/);
   assert.match(result.stderr, /docker logs --tail 100 dockbase-panel/);
-  assert.equal(f.calls().filter(x => x.startsWith('exec ')).length, 30);
+  // 30 probes for the default start plus 30 for the compatibility retry.
+  assert.equal(f.calls().filter(x => x.startsWith('exec ')).length, 60);
   assert.ok(!f.calls().some(x => x.startsWith('volume rm')));
 });
 

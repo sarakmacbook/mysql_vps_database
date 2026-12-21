@@ -228,6 +228,28 @@ version_ge() {
   [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
 }
 
+# `signed-by` repository options need apt 1.4 or newer. Ubuntu 16.04 ships
+# apt 1.2, which rejects the option, so its apt-get update fails and the
+# Docker repository looks unavailable even though Docker's frozen xenial
+# repo carries a 20.10-series engine. Detect the apt version instead of
+# only checking whether gpg can dearmor the key.
+apt_supports_signed_by() {
+  local version=""
+  version="$(apt-get --version 2>/dev/null | head -n1 | awk '{print $2}')"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+ ]] || return 1
+  version_ge "$version" "1.4"
+}
+
+# AppArmor only exists on some hosts (Ubuntu yes, minimal Debian containers
+# often no). Only pass an AppArmor profile option where it can be honored;
+# passing it to a dockerd built without AppArmor can reject the container.
+apparmor_available() {
+  [[ -d /sys/kernel/security/apparmor ]] && return 0
+  [[ -r /sys/module/apparmor/parameters/enabled ]] && return 0
+  command -v apparmor_status >/dev/null 2>&1 && return 0
+  return 1
+}
+
 try_convenience_script() {
   info 'Trying the official Docker install script (get.docker.com)...'
   if curl -fsSL --retry 2 --max-time 120 https://get.docker.com -o "$tmp_dir/get-docker.sh" 2>/dev/null \
@@ -250,8 +272,11 @@ try_docker_repository() {
     warn 'Could not download the Docker repository signing key.'
     return 1
   fi
-  # Trust the key the modern way (signed-by) when gpg can dearmor it; old releases fall back to apt-key.
-  if command -v gpg >/dev/null 2>&1 && gpg --batch --yes --dearmor < "$tmp_dir/docker.gpg" > "$tmp_dir/docker-keyring.gpg" 2>/dev/null; then
+  # Trust the key the modern way (signed-by) only when this apt understands
+  # it (1.4+) and gpg can dearmor it. Older releases (Ubuntu 16.04's apt 1.2,
+  # Debian 9's apt 1.4 boundary included) use apt-key, which still works
+  # there; choosing signed-by on apt 1.2 makes apt-get update fail outright.
+  if apt_supports_signed_by && command -v gpg >/dev/null 2>&1 && gpg --batch --yes --dearmor < "$tmp_dir/docker.gpg" > "$tmp_dir/docker-keyring.gpg" 2>/dev/null; then
     install -m 0644 "$tmp_dir/docker-keyring.gpg" /etc/apt/keyrings/docker.gpg
     printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/%s %s stable\n' \
       "$(dpkg --print-architecture)" "$ID" "$codename" > /etc/apt/sources.list.d/docker.list
@@ -389,7 +414,7 @@ if ! command -v docker >/dev/null 2>&1; then
     if command -v docker >/dev/null 2>&1; then
       diagnose_docker_failure
     fi
-    fail "Could not install Docker Engine on ${PRETTY_NAME:-this system}. The distribution's own package (Docker 1.13) is too old for the panel. Install Docker Engine 17.03 or newer from download.docker.com, then run this installer again."
+    fail "Could not install Docker Engine on ${PRETTY_NAME:-this system}. The distribution's own package (Docker 1.13) is too old for the panel. Install Docker Engine ${MIN_DOCKER_VERSION} or newer from download.docker.com, then run this installer again."
   fi
 else
   start_docker_service
@@ -479,36 +504,68 @@ if docker inspect --type container dockbase-panel >/dev/null 2>&1; then
     docker rm -f dockbase-panel >/dev/null || fail 'Could not replace the existing Dockbase panel container.'
   fi
 fi
-docker run -d --name dockbase-panel --restart unless-stopped \
-  --env-file "$INSTALL_DIR/.env" --env PORT=3000 \
-  --publish "${PANEL_PORT}:3000" \
-  --volume /var/run/docker.sock:/var/run/docker.sock \
-  --volume dockbase-panel-config:/app/state \
-  --security-opt no-new-privileges:true \
-  --label dockbase.managed=true \
-  dockbase-panel:latest >/dev/null
+# A successful `docker run -d` only means the container was created, so
+# probe inside the panel before reporting success, independently of
+# host/cloud firewalls. On Ubuntu 16.04-20.04 hosts the stock
+# seccomp/AppArmor profiles (old libseccomp/AppArmor) can kill the
+# container before Node starts ("Restarting (255)"); a first start that
+# never becomes healthy is therefore retried once with compatibility
+# profiles instead of leaving a restart loop behind.
+panel_compat_mode=0
+run_panel_container() {
+  local mode="${1:-default}"
+  local -a security_opts=(--security-opt no-new-privileges:true)
+  if [[ "$mode" == compat ]]; then
+    panel_compat_mode=1
+    # Last-resort compatibility for older Ubuntu/Docker hosts: unconfined
+    # seccomp (and AppArmor where present) instead of the host's stock
+    # profiles, which reject syscalls current images/runtimes use and make
+    # executing the Node binary fail with "operation not permitted".
+    # no-new-privileges is dropped too, as ancient runtimes handled it
+    # inconsistently. The panel already mounts the host Docker socket
+    # (root-equivalent), so these profiles add no real protection here;
+    # modern hosts never reach this branch because the default start
+    # already became healthy there.
+    security_opts=(--security-opt seccomp=unconfined)
+    if apparmor_available; then
+      security_opts+=(--security-opt apparmor=unconfined)
+    fi
+  fi
+  docker run -d --name dockbase-panel --restart unless-stopped \
+    --env-file "$INSTALL_DIR/.env" --env PORT=3000 \
+    --publish "${PANEL_PORT}:3000" \
+    --volume /var/run/docker.sock:/var/run/docker.sock \
+    --volume dockbase-panel-config:/app/state \
+    "${security_opts[@]}" \
+    --label dockbase.managed=true \
+    dockbase-panel:latest >/dev/null
+}
 
-umask 077
-{
-  printf 'DOCKER_INSTALLED_BY_DOCKBASE=%s\n' "$(( docker_installed_by_dockbase ))"
-  printf 'PANEL_RUN_METHOD=docker\n'
-  printf 'DOCKER_VERSION=%s\n' "${docker_version:-unknown}"
-} > "$INSTALL_DIR/.dockbase-install-state"
-if (( docker_installed_by_dockbase )); then
-  printf 'Docker was installed by this installer. Use "uninstall.sh --purge-docker" to remove Docker as well.\n'
-fi
+wait_for_panel_health() {
+  local attempt
+  for attempt in {1..30}; do
+    if docker exec dockbase-panel node -e "fetch('http://127.0.0.1:3000/api/health', { signal: AbortSignal.timeout(2000) }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" >/dev/null 2>&1; then
+      return 0
+    fi
+    (( attempt == 30 )) || sleep 1
+  done
+  return 1
+}
 
-# A successful `docker run -d` only means the container was created. Probe
-# inside it before reporting success, independently of host/cloud firewalls.
+run_panel_container default
+
 printf 'Waiting for the panel to start...\n'
 panel_ready=0
-for attempt in {1..30}; do
-  if docker exec dockbase-panel node -e "fetch('http://127.0.0.1:3000/api/health', { signal: AbortSignal.timeout(2000) }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" >/dev/null 2>&1; then
+if wait_for_panel_health; then
+  panel_ready=1
+else
+  warn 'The panel did not become healthy on the first start; it may be stuck restarting. Retrying once with compatibility security profiles for older Ubuntu/Docker hosts (seccomp/AppArmor unconfined). Docker volumes are preserved.'
+  docker rm -f dockbase-panel >/dev/null 2>&1 || true
+  if run_panel_container compat && wait_for_panel_health; then
     panel_ready=1
-    break
+    info 'The panel started with compatibility security profiles. Modern hosts do not need this retry; it exists for Ubuntu 16.04-20.04 Docker hosts whose stock seccomp/AppArmor profiles block current images.'
   fi
-  (( attempt == 30 )) || sleep 1
-done
+fi
 if (( ! panel_ready )); then
   warn 'The panel did not become healthy; it may have exited or be restarting.'
   panel_state="$(docker inspect --type container --format 'Panel status: {{.State.Status}}, exit code: {{.State.ExitCode}}, OOM killed: {{.State.OOMKilled}}, runtime error: {{.State.Error}}' dockbase-panel 2>&1 || true)"
@@ -521,7 +578,7 @@ if (( ! panel_ready )); then
     warn 'Could not read the container logs.'
   fi
   if docker logs --tail 100 dockbase-panel 2>&1 | grep -qE 'exec /usr/local/bin/node: operation not permitted|exec /usr/local/bin/node: permission denied'; then
-    warn 'Docker could not execute the Node binary inside the image; Dockbase has not started. This is a host Docker/container-runtime or filesystem issue, not a panel key/configuration issue. On Ubuntu 16.04, the bundled Docker may be too old for current images; upgrade Docker Engine and containerd, or preferably upgrade Ubuntu to a supported LTS release, then rerun the installer.'
+    warn 'Docker could not execute the Node binary inside the image; Dockbase has not started. This is a host Docker/container-runtime or filesystem issue, not a panel key/configuration issue. The installer already retried once with compatibility security profiles (seccomp/AppArmor unconfined). If Node still cannot exec, the host Docker/containerd/kernel is too old for current images: upgrade Docker Engine and containerd (the installer installs the newest engine this release offers), or preferably move to a supported Ubuntu LTS release, then rerun the installer.'
     warn 'Collect diagnostics with: sudo docker version; sudo docker info; uname -a; df -h; sudo journalctl -u docker -n 100 --no-pager; sudo journalctl -u containerd -n 100 --no-pager'
   fi
   if [[ "$panel_state" == *'exit code: 255'* ]]; then
@@ -529,6 +586,19 @@ if (( ! panel_ready )); then
   fi
   warn 'Inspect the startup error with: sudo docker logs --tail 100 dockbase-panel'
   fail 'Panel startup failed. Existing database and panel volumes have not been removed.'
+fi
+
+# Record the install only once the panel is actually serving, so a failed
+# startup does not overwrite the state of a previous working install.
+umask 077
+{
+  printf 'DOCKER_INSTALLED_BY_DOCKBASE=%s\n' "$(( docker_installed_by_dockbase ))"
+  printf 'PANEL_RUN_METHOD=docker\n'
+  printf 'PANEL_COMPAT_MODE=%s\n' "${panel_compat_mode}"
+  printf 'DOCKER_VERSION=%s\n' "${docker_version:-unknown}"
+} > "$INSTALL_DIR/.dockbase-install-state"
+if (( docker_installed_by_dockbase )); then
+  printf 'Docker was installed by this installer. Use "uninstall.sh --purge-docker" to remove Docker as well.\n'
 fi
 
 public_ip="$(detect_public_ip)"
