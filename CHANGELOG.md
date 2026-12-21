@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+
+- Database ports are now documented and labeled as open to the public; the guidance to restrict them to trusted IPs in the VPS firewall was removed from the README, SECURITY.md, installer output, and deploy dialog.
+
 ### Fixed
 
 - Fixed the panel container dying before Node starts (`Restarting (255)` / `exec /usr/local/bin/node: operation not permitted`) on Ubuntu 16.04–20.04 Docker hosts. The installer now probes the started panel and, if the first start never becomes healthy, automatically retries once with compatibility security profiles (`seccomp=unconfined`, `apparmor=unconfined` where AppArmor exists, `no-new-privileges` dropped); `compose.yaml` carries the same profiles for manual installs. The panel image is also pinned to `node:22-alpine3.20`, whose older Alpine/musl baseline Docker 20.10-era runtimes can start, instead of following the floating tag into ever-newer baselines.

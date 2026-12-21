@@ -22,7 +22,7 @@ No Git clone, npm install, or separate Docker Compose setup is needed. The insta
 
 To use another panel port, add `--port 8080` after the `-` and open `http://YOUR_SERVER_IP:8080` instead.
 
-> **Security:** Dockbase controls the host Docker daemon. Restrict panel and database ports with your firewall, and put the panel behind HTTPS before exposing it beyond a trusted network.
+> **Security:** Dockbase controls the host Docker daemon. Restrict panel ports with your firewall, and put the panel behind HTTPS before exposing it beyond a trusted network.
 
 ### Hosted UI preview: one-click Render deploy
 
@@ -216,7 +216,7 @@ If you want a managed PostgreSQL database on Railway or Render, create a Postgre
 
 ## Network and data notes
 
-- Database ports are published on all host interfaces so clients can connect using the displayed host and port. **Restrict these ports with your VPS firewall** to only trusted IP addresses; do not expose database ports openly to the internet.
+- Database ports are published on all host interfaces and are open to the public so clients can connect using the displayed host and port.
 - The host field changes the connection URL shown in the UI; it does not configure DNS or the firewall. Enter the IP address or DNS name clients should use.
 - Generated connection URLs are shown immediately after install and kept in the current browser tab’s session storage for convenience. They are not saved by this panel on the server. Copy and store them securely.
 - Credentials are applied as Docker environment variables during initialization. For MySQL/MariaDB the application user gets the displayed password, while the database root user gets a separate random password that is not shown.

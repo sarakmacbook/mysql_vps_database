@@ -10,7 +10,6 @@ Please do not open a public issue for security problems. Instead, use GitHub's p
 
 - Put the panel behind HTTPS (reverse proxy or VPN); never expose it on plain HTTP.
 - Keep the panel behind a trusted network; the access key is the only thing standing between a visitor and Docker control.
-- Restrict the database ports the panel publishes with your VPS firewall to trusted IPs only.
 - Use a strong `PANEL_TOKEN` or the first-run setup key (minimum 16 characters, stored scrypt-hashed with mode `0600`).
 - Restart and rotate the panel key if it is ever leaked; the volume data survives only in `dockbase-panel-config`.
 
