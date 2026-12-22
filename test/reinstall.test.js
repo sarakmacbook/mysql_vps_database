@@ -14,7 +14,7 @@ function fixture(t, owner, mounts) {
   const target = path.join(tmp, 'target');
   const bin = path.join(tmp, 'bin');
   fs.mkdirSync(source); fs.mkdirSync(target); fs.mkdirSync(bin);
-  for (const file of ['Dockerfile', 'compose.yaml', '.dockerignore', 'package.json', 'server.js', 'install.py', 'uninstall.sh', 'public']) {
+  for (const file of ['Dockerfile', 'compose.yaml', '.dockerignore', 'package.json', 'server.js', 'webauthn.js', 'install.py', 'uninstall.sh', 'public']) {
     fs.cpSync(path.join(repo, file), path.join(source, file), { recursive: true });
   }
   // Run the actual installer in a fixture with fake Docker. Bypass only the

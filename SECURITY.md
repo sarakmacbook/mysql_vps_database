@@ -8,10 +8,10 @@ Please do not open a public issue for security problems. Instead, use GitHub's p
 
 ## Deployment guidance (current best practice)
 
-- Put the panel behind HTTPS (reverse proxy or VPN); never expose it on plain HTTP.
-- Keep the panel behind a trusted network; the access key is the only thing standing between a visitor and Docker control.
-- Use a strong `PANEL_TOKEN` or the first-run setup key (minimum 16 characters, stored scrypt-hashed with mode `0600`).
-- Restart and rotate the panel key if it is ever leaked; the volume data survives only in `dockbase-panel-config`.
+- Put the panel behind HTTPS (reverse proxy or VPN); never expose it on plain HTTP. HTTPS is also required for passkey (WebAuthn) sign-in.
+- Keep the panel behind a trusted network; the panel password or passkey is the only thing standing between a visitor and Docker control.
+- Use a strong `PANEL_TOKEN` or the first-run setup password (minimum 8 characters, stored scrypt-hashed with mode `0600`; prefer a long unique password) and add a passkey for phishing-resistant sign-in.
+- Restart and rotate the panel password if it is ever leaked; sign-in sessions expire after 7 days and the volume data survives only in `dockbase-panel-config`.
 
 ## Scope
 

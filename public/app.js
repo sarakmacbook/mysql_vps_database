@@ -3,11 +3,16 @@ const state = { token: sessionStorage.getItem('panelToken') || '', databases: []
 const iconClass = id => ({ mysql: 'amber', postgres: 'blue', mariadb: 'violet', mongodb: 'green', redis: 'red' }[id] || 'amber');
 const iconText = id => ({ mysql: 'MY', postgres: 'PG', mariadb: 'MA', mongodb: 'MG', redis: 'RE' }[id] || 'DB');
 const names = { mysql: 'MySQL', postgres: 'PostgreSQL', mariadb: 'MariaDB', mongodb: 'MongoDB', redis: 'Redis' };
-function escapeHtml(value) { return String(value).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c])); }
+function escapeHtml(value) { return String(value).replace(/[&<>\"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '\"':'&quot;', "'":'&#39;' }[c])); }
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}`, ...(options.headers || {}) } });
   const data = await response.json().catch(() => ({}));
-  if (response.status === 401) { lock(); throw new Error(data.error || 'Access key required.'); }
+  if (response.status === 401) {
+    const error = new Error(data.error || 'Sign in required.');
+    error.authFailure = true;
+    lock();
+    throw error;
+  }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
   return data;
 }
@@ -32,8 +37,10 @@ function toast(message) {
 function switchView(view) {
   $('#overview-view').classList.toggle('hidden', view !== 'overview');
   $('#databases-view').classList.toggle('hidden', view !== 'databases');
-  $('#crumb').textContent = view === 'overview' ? 'Overview' : 'Databases';
+  $('#security-view').classList.toggle('hidden', view !== 'security');
+  $('#crumb').textContent = view === 'overview' ? 'Overview' : view === 'databases' ? 'Databases' : 'Security';
   document.querySelectorAll('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.view === view));
+  if (view === 'security') renderSecurity();
 }
 function connectionFor(name) { return sessionStorage.getItem(`connection:${name}`) || ''; }
 let pollTimer = null;
@@ -53,7 +60,7 @@ async function refreshInstallations() {
   } catch (error) {
     $('#engine-status').textContent = 'Docker unavailable';
     const isDockerConn = /cannot connect to the docker daemon|failed to connect to the docker api|is the docker daemon running|docker\.sock/i.test(error.message);
-    if (error.message !== 'Invalid panel access key.') toast(isDockerConn ? 'Couldn’t reach the Docker daemon.' : error.message);
+    if (!error.authFailure) toast(isDockerConn ? 'Couldn’t reach the Docker daemon.' : error.message);
     renderInstallations(error.message);
   }
   schedulePoll();
@@ -150,43 +157,197 @@ async function runAction(action, name, button) {
     await refreshInstallations();
   } catch (error) { toast(error.message); button.disabled = false; }
 }
-let setupRequired = false;
-function renderAuthMode(isSetup) {
-  setupRequired = isSetup;
+
+// --- Passkeys (WebAuthn) ----------------------------------------------------
+function passkeySupported() {
+  return Boolean(window.PublicKeyCredential && navigator.credentials && window.isSecureContext);
+}
+function b64urlToBuffer(value) {
+  const binary = atob(String(value).replace(/-/g, '+').replace(/_/g, '/'));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+function bufferToB64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function publicKeyOptions(options) {
+  return {
+    ...options,
+    challenge: b64urlToBuffer(options.challenge),
+    user: { ...options.user, id: b64urlToBuffer(options.user.id) },
+    allowCredentials: (options.allowCredentials || []).map(credential => ({ ...credential, id: b64urlToBuffer(credential.id) })),
+    excludeCredentials: (options.excludeCredentials || []).map(credential => ({ ...credential, id: b64urlToBuffer(credential.id) })),
+  };
+}
+function ceremonyError(error) {
+  return error && error.name === 'NotAllowedError' ? 'The passkey request was cancelled or timed out.' : (error.message || 'Passkey request failed.');
+}
+async function passkeySignIn() {
+  const button = $('#passkey-login');
+  button.disabled = true;
+  $('#login-error').textContent = '';
+  try {
+    if (!passkeySupported()) throw new Error('Passkeys require HTTPS (or localhost) and a modern browser.');
+    const optionsResponse = await fetch('/api/passkey/login/options', { method: 'POST', headers: { 'content-type': 'application/json' } });
+    const options = await optionsResponse.json().catch(() => ({}));
+    if (!optionsResponse.ok) throw new Error(options.error || 'Could not start passkey sign-in.');
+    const credential = await navigator.credentials.get({ publicKey: publicKeyOptions(options) });
+    const verifyResponse = await fetch('/api/passkey/login/verify', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: credential.id,
+        rawId: bufferToB64url(credential.rawId),
+        type: credential.type,
+        response: {
+          clientDataJSON: bufferToB64url(credential.response.clientDataJSON),
+          authenticatorData: bufferToB64url(credential.response.authenticatorData),
+          signature: bufferToB64url(credential.response.signature),
+          userHandle: credential.response.userHandle ? bufferToB64url(credential.response.userHandle) : null,
+        },
+      }),
+    });
+    const result = await verifyResponse.json().catch(() => ({}));
+    if (!verifyResponse.ok) throw new Error(result.error || 'Passkey sign-in failed.');
+    await unlock(result.token);
+  } catch (error) {
+    $('#login-error').textContent = ceremonyError(error);
+  } finally {
+    button.disabled = false;
+  }
+}
+async function addPasskey(name) {
+  const options = await api('/api/passkey/register/options', { method: 'POST' });
+  const credential = await navigator.credentials.create({ publicKey: publicKeyOptions(options) });
+  return api('/api/passkey/register/verify', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: credential.id,
+      rawId: bufferToB64url(credential.rawId),
+      type: credential.type,
+      response: {
+        clientDataJSON: bufferToB64url(credential.response.clientDataJSON),
+        attestationObject: bufferToB64url(credential.response.attestationObject),
+        transports: credential.response.getTransports ? credential.response.getTransports() : [],
+      },
+      name,
+    }),
+  });
+}
+function openAddPasskey(defaultName = 'My passkey') {
+  if (!passkeySupported()) { toast('Passkeys require HTTPS (or localhost) and a modern browser.'); return; }
+  showModal(`<div class="engine-icon green">⚿</div><h2 id="modal-title">Add a passkey</h2><p class="modal-subtitle">Use your fingerprint, face, or security key to sign in without typing your password.</p><form id="passkey-form"><div class="form-grid"><div class="field wide"><label for="passkey-name">Passkey name</label><input id="passkey-name" name="name" value="${escapeHtml(defaultName)}" maxlength="40" required><span class="field-hint">A label to recognize this passkey later, for example “Work laptop”.</span></div></div><div class="modal-error" id="passkey-error"></div><div class="modal-actions"><button class="cancel-btn" type="button" id="cancel-passkey">Cancel</button><button class="primary-btn modal-submit" type="submit">Create passkey <span>↗</span></button></div></form>`);
+  $('#cancel-passkey').onclick = closeModal;
+  $('#passkey-form').onsubmit = async event => {
+    event.preventDefault();
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    submit.disabled = true; submit.textContent = 'Waiting for your device…';
+    $('#passkey-error').textContent = '';
+    try {
+      await addPasskey($('#passkey-name').value.trim() || 'My passkey');
+      closeModal();
+      toast('Passkey added.');
+      await renderSecurity();
+    } catch (error) {
+      $('#passkey-error').textContent = ceremonyError(error);
+      submit.disabled = false; submit.innerHTML = 'Create passkey <span>↗</span>';
+    }
+  };
+}
+function offerPasskeySetup() {
+  if (!passkeySupported()) return;
+  showModal(`<div class="engine-icon green">⚿</div><h2 id="modal-title">Add a passkey?</h2><p class="modal-subtitle">Passkeys let you sign in with your fingerprint, face, or security key instead of typing your password. You can add one now or later from the Security page.</p><div class="modal-actions"><button class="cancel-btn" type="button" id="passkey-later">Maybe later</button><button class="primary-btn modal-submit" type="button" id="passkey-now">Add a passkey <span>↗</span></button></div>`);
+  $('#passkey-later').onclick = closeModal;
+  $('#passkey-now').onclick = () => { closeModal(); openAddPasskey(); };
+}
+async function renderSecurity() {
+  const supported = passkeySupported();
+  $('#passkey-support-note').classList.toggle('hidden', supported);
+  $('#add-passkey').disabled = !supported;
+  let passkeys = [];
+  try {
+    ({ passkeys } = await api('/api/passkeys'));
+  } catch (error) {
+    if (!error.authFailure) toast(error.message);
+    return;
+  }
+  $('#passkey-count').textContent = passkeys.length;
+  $('#passkey-empty').classList.toggle('hidden', passkeys.length > 0);
+  $('#passkey-list').innerHTML = passkeys.map(key => `<div class="passkey-row"><div class="passkey-icon">⚿</div><div class="passkey-main"><b>${escapeHtml(key.name)}</b><small>Added ${escapeHtml(key.createdAt)}${key.transports && key.transports.length ? ' · ' + escapeHtml(key.transports.join(', ')) : ''}</small></div><button class="danger-btn" data-remove-passkey="${escapeHtml(key.id)}">Remove</button></div>`).join('');
+  $('#passkey-list').querySelectorAll('[data-remove-passkey]').forEach(button => button.onclick = () => removePasskey(button.dataset.removePasskey, button));
+}
+async function removePasskey(id, button) {
+  if (!confirm('Remove this passkey? You will no longer be able to sign in with it.')) return;
+  button.disabled = true;
+  try {
+    await api(`/api/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('Passkey removed.');
+    await renderSecurity();
+  } catch (error) {
+    toast(error.message);
+    button.disabled = false;
+  }
+}
+
+// --- Sign-in / first-run setup ---------------------------------------------
+let authStatus = { setupRequired: false, passwordLogin: true, passkeyLogin: false };
+function renderAuthMode(status) {
+  authStatus = status;
+  const isSetup = status.setupRequired;
   $('#login-title').textContent = isSetup ? 'Set up your workspace.' : 'Welcome back.';
   $('#login-description').textContent = isSetup
-    ? 'Create a strong access key to secure your database panel.'
-    : 'Enter your panel access key to manage your Docker databases.';
-  $('#token-label').textContent = isSetup ? 'Create access key' : 'Panel access key';
-  $('#panel-token').placeholder = isSetup ? 'At least 16 characters' : 'Paste your access key';
+    ? 'Create a password to secure your database panel.'
+    : 'Sign in to manage your Docker databases.';
+  $('#token-label').textContent = isSetup ? 'Create password' : 'Password';
+  $('#panel-token').placeholder = isSetup ? 'At least 8 characters' : 'Enter your password';
   $('#panel-token').autocomplete = isSetup ? 'new-password' : 'current-password';
-  $('#panel-token').minLength = isSetup ? 16 : 1;
+  $('#panel-token').minLength = isSetup ? 8 : 1;
   $('#confirm-key-field').classList.toggle('hidden', !isSetup);
   $('#confirm-token').required = isSetup;
-  $('#login-submit').innerHTML = isSetup ? 'Create access key <span>→</span>' : 'Unlock workspace <span>→</span>';
+  $('#login-submit').innerHTML = isSetup ? 'Create password <span>→</span>' : 'Sign in <span>→</span>';
+  const showPassword = isSetup || status.passwordLogin;
+  $('#login-form').classList.toggle('hidden', !showPassword);
+  const showPasskey = !isSetup && status.passkeyLogin;
+  $('#passkey-login').classList.toggle('hidden', !showPasskey);
+  $('#passkey-divider').classList.toggle('hidden', !(showPasskey && showPassword));
   $('#login-hint').textContent = isSetup
-    ? 'This is a one-time setup. Save your key somewhere safe; it cannot be recovered.'
-    : 'Use the access key configured for this server.';
+    ? 'This is a one-time setup. You can add a passkey for faster sign-in afterwards.'
+    : status.passkeyLogin && !status.passwordLogin
+      ? 'This panel is protected by a passkey.'
+      : 'Use the password configured for this server.';
 }
 $('#login-form').onsubmit = async event => {
   event.preventDefault();
   const button = $('#login-submit');
-  const token = $('#panel-token').value.trim();
+  const password = $('#panel-token').value;
   button.disabled = true; $('#login-error').textContent = '';
   try {
-    if (setupRequired) {
-      if (token !== $('#confirm-token').value.trim()) throw new Error('The access keys do not match.');
+    if (authStatus.setupRequired) {
+      if (password !== $('#confirm-token').value) throw new Error('The passwords do not match.');
       const response = await fetch('/api/setup', {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token }),
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password }),
       });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || 'Could not complete initial setup.');
+      await unlock(result.token);
+      offerPasskeySetup();
+    } else {
+      const response = await fetch('/api/login', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Could not sign in.');
+      await unlock(result.token);
     }
-    await unlock(token);
   } catch (error) { $('#login-error').textContent = error.message; }
   finally { button.disabled = false; }
 };
+$('#passkey-login').onclick = passkeySignIn;
 $('#logout').onclick = lock;
+$('#add-passkey').onclick = () => openAddPasskey();
 document.querySelectorAll('.nav-item').forEach(item => item.onclick = () => switchView(item.dataset.view));
 ['top-install', 'hero-install', 'empty-install'].forEach(id => $('#' + id).onclick = () => switchView('databases'));
 $('#refresh').onclick = refreshInstallations;
@@ -195,8 +356,8 @@ async function initializeAuth() {
   try {
     const response = await fetch('/api/setup-status', { cache: 'no-store' });
     const result = await response.json();
-    renderAuthMode(Boolean(result.setupRequired));
-    if (setupRequired) {
+    renderAuthMode({ setupRequired: Boolean(result.setupRequired), passwordLogin: Boolean(result.passwordLogin), passkeyLogin: Boolean(result.passkeyLogin) });
+    if (authStatus.setupRequired) {
       state.token = ''; sessionStorage.removeItem('panelToken');
       $('#login-screen').classList.remove('hidden');
       return;
@@ -207,7 +368,7 @@ async function initializeAuth() {
     }
     $('#login-screen').classList.remove('hidden');
   } catch {
-    renderAuthMode(false);
+    renderAuthMode({ setupRequired: false, passwordLogin: true, passkeyLogin: false });
     $('#login-screen').classList.remove('hidden');
     $('#login-error').textContent = 'Could not check setup status. Refresh and try again.';
   }

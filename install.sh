@@ -454,7 +454,7 @@ copy_panel_files() {
     info 'Installer is running from the install directory; reusing files already there.'
     return 0
   fi
-  cp -a "$src"/Dockerfile "$src"/compose.yaml "$src"/.dockerignore "$src"/package.json "$src"/server.js "$src"/install.sh "$src"/uninstall.sh "$src"/public "$INSTALL_DIR"/
+  cp -a "$src"/Dockerfile "$src"/compose.yaml "$src"/.dockerignore "$src"/package.json "$src"/server.js "$src"/webauthn.js "$src"/install.sh "$src"/uninstall.sh "$src"/public "$INSTALL_DIR"/
   # install.py is the Python entry point; tolerate sources predating it.
   for file in install.py; do
     [[ -f "$src/$file" ]] && cp -a "$src/$file" "$INSTALL_DIR"/
@@ -603,8 +603,8 @@ fi
 
 public_ip="$(detect_public_ip)"
 printf '\nDockbase is ready: http://%s:%s\n' "$public_ip" "$PANEL_PORT"
-printf 'Open the panel URL and create your access key during first-time setup.\n'
-printf 'Keep your key private. The panel can control Docker on this server.\n'
+printf 'Open the panel URL and create your password during first-time setup.\n'
+printf 'Keep your password private. The panel can control Docker on this server.\n'
 printf 'Database ports are open to the public.\n'
 printf 'Installed at %s\n' "$INSTALL_DIR"
 printf 'Panel management: docker run\n'
