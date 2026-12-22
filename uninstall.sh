@@ -194,7 +194,7 @@ fi
 if (( ${#volumes[@]} )); then
   info "  - ${#volumes[@]} data volume(s), including all database data: ${volumes[*]}"
 fi
-[[ -e "$install_dir_real" ]] && info "  - the installation directory $install_dir_real (including the panel access key)"
+[[ -e "$install_dir_real" ]] && info "  - the installation directory $install_dir_real (including the panel credentials)"
 info ''
 info 'This cannot be undone.'
 

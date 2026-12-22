@@ -3,6 +3,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const webauthn = require('./webauthn.js');
 
 const PORT = (() => {
   const parsed = Number(process.env.PORT || 3000);
@@ -86,37 +87,184 @@ function enc(value) { return encodeURIComponent(String(value)); }
 function makeCredential(value, salt = crypto.randomBytes(16).toString('hex')) {
   return { salt, verifier: crypto.scryptSync(value, salt, 32).toString('hex') };
 }
-function loadCredential() {
-  if (process.env.PANEL_TOKEN) return makeCredential(process.env.PANEL_TOKEN);
-  try {
-    let stored;
-    try { stored = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); }
-    catch (parseError) {
-      if (parseError.code === 'ENOENT') return null;
-      throw new Error('Invalid panel setup file (not valid JSON). Remove or repair ' + CONFIG_FILE + '.');
-    }
-    if (stored.version !== 1 || typeof stored.salt !== 'string' || !/^[a-f0-9]{32}$/.test(stored.salt) || typeof stored.verifier !== 'string' || !/^[a-f0-9]{64}$/.test(stored.verifier)) {
-      throw new Error('Invalid panel setup file. Remove or repair ' + CONFIG_FILE + '.');
-    }
-    return { salt: stored.salt, verifier: stored.verifier };
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
+
+// Panel access state: one password credential (from PANEL_TOKEN or first-run
+// setup, minimum 8 characters), optional WebAuthn passkeys, and a secret for
+// signing short-lived session tokens issued after a login.
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+const isHex = (value, length) => typeof value === 'string' && value.length === length && new RegExp(`^[a-f0-9]{${length}}$`).test(value);
+const isB64Url = (value, max) => typeof value === 'string' && value.length >= 1 && value.length <= max && /^[A-Za-z0-9_-]+$/.test(value);
+
+function invalidConfig() {
+  return new Error('Invalid panel setup file. Remove or repair ' + CONFIG_FILE + '.');
 }
-let credential;
+function parseStoredPassword(value) {
+  if (!value || typeof value !== 'object' || !isHex(value.salt, 32) || !isHex(value.verifier, 64)) throw invalidConfig();
+  return { salt: value.salt, verifier: value.verifier };
+}
+function parseStoredPasskey(value) {
+  if (!value || typeof value !== 'object') throw invalidConfig();
+  if (!isB64Url(value.id, 512)) throw invalidConfig();
+  if (!isB64Url(value.publicKey, 4096)) throw invalidConfig();
+  if (!Number.isInteger(value.algorithm) || !webauthn.SIGNATURE_ALGORITHMS[value.algorithm]) throw invalidConfig();
+  if (!Number.isInteger(value.counter) || value.counter < 0 || value.counter > 4294967295) throw invalidConfig();
+  if (!Array.isArray(value.transports) || value.transports.length > 8 || value.transports.some(t => typeof t !== 'string' || t.length > 24)) throw invalidConfig();
+  if (typeof value.name !== 'string' || value.name.length > 40) throw invalidConfig();
+  if (typeof value.createdAt !== 'string' || value.createdAt.length > 40) throw invalidConfig();
+  return { id: value.id, publicKey: value.publicKey, algorithm: value.algorithm, counter: value.counter, transports: value.transports, name: value.name, createdAt: value.createdAt };
+}
+
+// auth.password is the active password credential (env token wins);
+// auth.storedPassword is what is persisted (never the PANEL_TOKEN itself).
+const auth = {
+  password: null,
+  storedPassword: null,
+  passkeys: [],
+  userId: '',
+  sessionSecret: '',
+};
+function loadState() {
+  const state = {
+    password: null,
+    storedPassword: null,
+    passkeys: [],
+    userId: crypto.randomBytes(32).toString('base64url'),
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
+    migrated: false,
+  };
+  let stored;
+  try { stored = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); }
+  catch (error) {
+    if (error && error.code === 'ENOENT') stored = null;
+    else if (error instanceof SyntaxError) throw new Error('Invalid panel setup file (not valid JSON). Remove or repair ' + CONFIG_FILE + '.');
+    else throw new Error('Invalid panel setup file. Remove or repair ' + CONFIG_FILE + '.');
+  }
+  if (stored !== null && stored.version === 1) {
+    // Version 1 stored the password verifier at the top level.
+    state.storedPassword = parseStoredPassword(stored);
+    state.migrated = true;
+  } else if (stored !== null && stored.version === 2) {
+    if (stored.password !== null && stored.password !== undefined) state.storedPassword = parseStoredPassword(stored.password);
+    if (!isB64Url(stored.userId, 88)) throw invalidConfig();
+    const userBytes = Buffer.from(stored.userId, 'base64url');
+    if (userBytes.length < 16 || userBytes.length > 64) throw invalidConfig();
+    state.userId = stored.userId;
+    if (!isHex(stored.sessionSecret, 64)) throw invalidConfig();
+    state.sessionSecret = stored.sessionSecret;
+    if (!Array.isArray(stored.passkeys) || stored.passkeys.length > 20) throw invalidConfig();
+    state.passkeys = stored.passkeys.map(parseStoredPasskey);
+    if (new Set(state.passkeys.map(key => key.id)).size !== state.passkeys.length) throw invalidConfig();
+  } else if (stored !== null) {
+    throw invalidConfig();
+  }
+  state.password = process.env.PANEL_TOKEN ? makeCredential(process.env.PANEL_TOKEN) : state.storedPassword;
+  return state;
+}
+function saveConfig({ createOnly = false } = {}) {
+  const payload = JSON.stringify({
+    version: 2,
+    userId: auth.userId,
+    sessionSecret: auth.sessionSecret,
+    password: auth.storedPassword,
+    passkeys: auth.passkeys,
+  }) + '\n';
+  fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(CONFIG_FILE, createOnly ? 'wx' : 'w', 0o600);
+  try { fs.writeFileSync(fd, payload); } finally { fs.closeSync(fd); }
+  fs.chmodSync(CONFIG_FILE, 0o600);
+}
 try {
-  credential = loadCredential();
+  const loaded = loadState();
+  Object.assign(auth, {
+    password: loaded.password,
+    storedPassword: loaded.storedPassword,
+    passkeys: loaded.passkeys,
+    userId: loaded.userId,
+    sessionSecret: loaded.sessionSecret,
+  });
+  if (loaded.migrated) {
+    try { saveConfig(); } catch { console.warn('Could not upgrade the panel setup file in place; continuing in memory.'); }
+  }
 } catch (error) {
   // Fail closed: never start with unreadable panel credentials.
   console.error('Cannot start: ' + error.message);
   process.exit(1);
 }
+const setupRequired = () => !auth.password && auth.passkeys.length === 0;
+
+function sessionMac(payload) {
+  return crypto.createHmac('sha256', Buffer.from(auth.sessionSecret, 'hex')).update(payload).digest('base64url');
+}
+function issueSession() {
+  const expires = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
+  const payload = `s1.${expires}.${crypto.randomBytes(16).toString('base64url')}`;
+  return `${payload}.${sessionMac(payload)}`;
+}
+function looksLikeSession(token) {
+  return typeof token === 'string' && token.startsWith('s1.') && token.split('.').length === 4;
+}
+function verifySession(token) {
+  const parts = String(token).split('.');
+  if (parts.length !== 4 || parts[0] !== 's1') return false;
+  const expires = Number(parts[1]);
+  if (!Number.isSafeInteger(expires)) return false;
+  const expected = Buffer.from(sessionMac(`s1.${parts[1]}.${parts[2]}`), 'base64url');
+  const given = Buffer.from(parts[3], 'base64url');
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return false;
+  return expires > Math.floor(Date.now() / 1000);
+}
+function passwordMatches(secret) {
+  if (!auth.password || typeof secret !== 'string' || secret.length < 1 || secret.length > 256) return false;
+  const candidate = makeCredential(secret, auth.password.salt).verifier;
+  return crypto.timingSafeEqual(Buffer.from(candidate, 'hex'), Buffer.from(auth.password.verifier, 'hex'));
+}
 function authorized(req) {
   const header = req.headers.authorization || '';
-  if (!credential || !header.startsWith('Bearer ') || header.length > 263) return false;
-  const candidate = makeCredential(header.slice(7), credential.salt).verifier;
-  return crypto.timingSafeEqual(Buffer.from(candidate, 'hex'), Buffer.from(credential.verifier, 'hex'));
+  if (!header.startsWith('Bearer ') || header.length > 263) return false;
+  const token = header.slice(7);
+  if (looksLikeSession(token) && verifySession(token)) return true;
+  return passwordMatches(token);
+}
+
+// WebAuthn ceremony challenges are single-use and expire after five minutes.
+const webAuthnChallenges = new Map();
+function createChallenge(purpose) {
+  for (const [key, value] of webAuthnChallenges) if (value.expires < Date.now()) webAuthnChallenges.delete(key);
+  if (webAuthnChallenges.size > 256) webAuthnChallenges.clear();
+  const challenge = crypto.randomBytes(32).toString('base64url');
+  webAuthnChallenges.set(challenge, { purpose, expires: Date.now() + 5 * 60 * 1000 });
+  return challenge;
+}
+function consumeChallenge(challenge, purpose) {
+  const entry = typeof challenge === 'string' ? webAuthnChallenges.get(challenge) : undefined;
+  if (!entry) return false;
+  webAuthnChallenges.delete(challenge);
+  return entry.purpose === purpose && entry.expires >= Date.now();
+}
+// The RP ID follows PANEL_RP_ID when set, otherwise the host being used to
+// reach the panel. PANEL_ORIGINS (comma separated) pins accepted origins.
+function rpIdFor(req) {
+  const configured = String(process.env.PANEL_RP_ID || '').trim().toLowerCase();
+  if (configured) return configured;
+  const host = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
+  return /^[a-z0-9.-]{1,253}$/.test(host) ? host : 'localhost';
+}
+function expectedOrigins() {
+  return String(process.env.PANEL_ORIGINS || '').split(',').map(value => value.trim()).filter(Boolean);
+}
+function publicPasskey(key) {
+  return { id: key.id, name: key.name, createdAt: key.createdAt, transports: key.transports };
+}
+function publicPasskeyCredentials(key) {
+  return { type: 'public-key', id: key.id, transports: key.transports };
+}
+function passkeyName(value) {
+  const cleaned = typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 40) : '';
+  return cleaned || `Passkey ${new Date().toISOString().slice(0, 10)}`;
+}
+function decodeBase64url(value, max, label) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > max || !/^[A-Za-z0-9_-]+$/.test(value)) throw new HttpError(400, `${label} is missing or invalid.`);
+  return Buffer.from(value, 'base64url');
 }
 function json(res, code, data) {
   const payload = JSON.stringify(data);
@@ -222,30 +370,92 @@ function sendFile(req, res, filename, contentType) {
 async function route(req, res) {
   const pathname = new URL(req.url, 'http://localhost').pathname;
   if (req.method === 'GET' && pathname === '/api/health') return json(res, 200, { ok: true });
-  if (req.method === 'GET' && pathname === '/api/setup-status') return json(res, 200, { setupRequired: !credential });
+  if (req.method === 'GET' && pathname === '/api/setup-status') {
+    return json(res, 200, { setupRequired: setupRequired(), passwordLogin: Boolean(auth.password), passkeyLogin: auth.passkeys.length > 0 });
+  }
   if (req.method === 'POST' && pathname === '/api/setup') {
     const retryAfter = rateLimited(req, 5, 60000);
     if (retryAfter) { res.setHeader('retry-after', String(retryAfter)); return json(res, 429, { error: 'Too many setup attempts. Try again later.' }); }
-    if (credential) return json(res, 409, { error: 'Initial setup is already complete.' });
+    if (!setupRequired()) return json(res, 409, { error: 'Initial setup is already complete.' });
     let input;
     try { input = await body(req); } catch (error) { return json(res, error.status || 400, { error: error.message }); }
-    if (typeof input.token !== 'string' || input.token.length < 16 || input.token.length > 256) {
-      return json(res, 400, { error: 'Access key must be between 16 and 256 characters.' });
+    // `token` is accepted as a legacy alias for `password`.
+    const secret = typeof input.password === 'string' ? input.password : input.token;
+    if (typeof secret !== 'string' || secret.length < 8 || secret.length > 256) {
+      return json(res, 400, { error: 'Password must be between 8 and 256 characters.' });
     }
-    const created = makeCredential(input.token);
+    const created = makeCredential(secret);
+    auth.storedPassword = created;
+    auth.password = created;
     try {
-      fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true, mode: 0o700 });
-      const fd = fs.openSync(CONFIG_FILE, 'wx', 0o600);
-      try { fs.writeFileSync(fd, JSON.stringify({ version: 1, ...created }) + '\n'); } finally { fs.closeSync(fd); }
-      fs.chmodSync(CONFIG_FILE, 0o600);
-      credential = created;
-      return json(res, 201, { ok: true });
+      saveConfig({ createOnly: true });
+      return json(res, 201, { ok: true, token: issueSession() });
     } catch (error) {
+      auth.storedPassword = null;
+      auth.password = null;
       if (error.code === 'EEXIST') {
-        credential = loadCredential();
+        try { Object.assign(auth, loadState()); } catch {}
         return json(res, 409, { error: 'Initial setup is already complete.' });
       }
       return json(res, 500, { error: 'Could not save setup. Check that the panel state directory is writable.' });
+    }
+  }
+  if (req.method === 'POST' && pathname === '/api/login') {
+    const retryAfter = rateLimited(req, 30, 60000);
+    if (retryAfter) { res.setHeader('retry-after', String(retryAfter)); return json(res, 429, { error: 'Too many failed attempts. Try again later.' }); }
+    let input;
+    try { input = await body(req); } catch (error) { return json(res, error.status || 400, { error: error.message }); }
+    const secret = typeof input.password === 'string' ? input.password : input.token;
+    if (!passwordMatches(secret)) return json(res, 401, { error: 'Invalid panel password.' });
+    return json(res, 200, { ok: true, token: issueSession() });
+  }
+  if (req.method === 'POST' && pathname === '/api/passkey/login/options') {
+    const retryAfter = rateLimited(req, 30, 60000);
+    if (retryAfter) { res.setHeader('retry-after', String(retryAfter)); return json(res, 429, { error: 'Too many failed attempts. Try again later.' }); }
+    if (!auth.passkeys.length) return json(res, 400, { error: 'No passkeys are registered for this panel.' });
+    return json(res, 200, {
+      challenge: createChallenge('login'),
+      rpId: rpIdFor(req),
+      timeout: 60000,
+      userVerification: 'preferred',
+      allowCredentials: auth.passkeys.map(publicPasskeyCredentials),
+    });
+  }
+  if (req.method === 'POST' && pathname === '/api/passkey/login/verify') {
+    const retryAfter = rateLimited(req, 30, 60000);
+    if (retryAfter) { res.setHeader('retry-after', String(retryAfter)); return json(res, 429, { error: 'Too many failed attempts. Try again later.' }); }
+    try {
+      const input = await body(req);
+      const id = typeof input.id === 'string' ? input.id : '';
+      const record = auth.passkeys.find(key => key.id === id);
+      if (!record) return json(res, 401, { error: 'Passkey not recognized.' });
+      const response = input.response && typeof input.response === 'object' ? input.response : {};
+      const clientDataJSON = decodeBase64url(response.clientDataJSON, 4096, 'Passkey client data');
+      const client = webauthn.parseClientData(clientDataJSON);
+      if (!consumeChallenge(client.challenge, 'login')) return json(res, 400, { error: 'Passkey challenge expired or already used. Start again.' });
+      if (response.userHandle != null && response.userHandle !== '') {
+        const userHandle = decodeBase64url(response.userHandle, 128, 'Passkey user handle');
+        if (!userHandle.equals(Buffer.from(auth.userId, 'base64url'))) return json(res, 401, { error: 'Passkey belongs to a different user.' });
+      }
+      const { counter } = webauthn.verifyAssertion({
+        authenticatorData: decodeBase64url(response.authenticatorData, 2048, 'Passkey authenticator data'),
+        signature: decodeBase64url(response.signature, 1024, 'Passkey signature'),
+        clientDataJSON,
+        challenge: client.challenge,
+        expectedRpId: rpIdFor(req),
+        expectedOrigins: expectedOrigins(),
+        publicKeyCose: Buffer.from(record.publicKey, 'base64url'),
+        algorithm: record.algorithm,
+        counter: record.counter,
+      });
+      record.counter = counter;
+      try { saveConfig(); } catch {}
+      return json(res, 200, { ok: true, token: issueSession() });
+    } catch (error) {
+      if (error instanceof HttpError) return json(res, error.status, { error: error.message });
+      if (error instanceof webauthn.WebAuthnError) return json(res, error.status, { error: error.message });
+      console.error(error);
+      return json(res, 500, { error: 'Unexpected error.' });
     }
   }
   if (!pathname.startsWith('/api/')) {
@@ -257,7 +467,8 @@ async function route(req, res) {
   if (!authorized(req)) {
     const retryAfter = rateLimited(req, 30, 60000);
     if (retryAfter) { res.setHeader('retry-after', String(retryAfter)); return json(res, 429, { error: 'Too many failed attempts. Try again later.' }); }
-    return json(res, 401, { error: 'Invalid panel access key.' });
+    const bearer = String(req.headers.authorization || '').slice(7);
+    return json(res, 401, { error: looksLikeSession(bearer) ? 'Session expired. Sign in again.' : 'Invalid panel password.' });
   }
   try {
     if (req.method === 'GET' && pathname === '/api/databases') {
@@ -350,9 +561,74 @@ async function route(req, res) {
       await docker([action, name]);
       return json(res, 200, { ok: true, name, action });
     }
+    if (req.method === 'GET' && pathname === '/api/passkeys') {
+      return json(res, 200, { passkeys: auth.passkeys.map(publicPasskey) });
+    }
+    if (req.method === 'POST' && pathname === '/api/passkey/register/options') {
+      return json(res, 200, {
+        challenge: createChallenge('register'),
+        rp: { id: rpIdFor(req), name: 'Dockbase' },
+        user: { id: auth.userId, name: 'dockbase-panel', displayName: 'Dockbase panel' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }, { type: 'public-key', alg: -8 }],
+        timeout: 60000,
+        attestation: 'none',
+        authenticatorSelection: { residentKey: 'preferred', requireResidentKey: false, userVerification: 'preferred' },
+        excludeCredentials: auth.passkeys.map(publicPasskeyCredentials),
+      });
+    }
+    if (req.method === 'POST' && pathname === '/api/passkey/register/verify') {
+      const input = await body(req);
+      const id = typeof input.id === 'string' ? input.id : '';
+      const rawId = typeof input.rawId === 'string' ? input.rawId : '';
+      if (!isB64Url(id, 512) || rawId !== id) return json(res, 400, { error: 'Passkey id is missing or invalid.' });
+      const response = input.response && typeof input.response === 'object' ? input.response : {};
+      const clientDataJSON = decodeBase64url(response.clientDataJSON, 4096, 'Passkey client data');
+      const client = webauthn.parseClientData(clientDataJSON);
+      if (!consumeChallenge(client.challenge, 'register')) return json(res, 400, { error: 'Passkey challenge expired or already used. Start again.' });
+      if (auth.passkeys.some(key => key.id === id)) return json(res, 409, { error: 'This passkey is already registered.' });
+      const registration = webauthn.verifyRegistration({
+        attestationObject: decodeBase64url(response.attestationObject, 16384, 'Passkey attestation object'),
+        clientDataJSON,
+        challenge: client.challenge,
+        expectedRpId: rpIdFor(req),
+        expectedOrigins: expectedOrigins(),
+      });
+      if (!registration.credentialId.equals(Buffer.from(id, 'base64url'))) return json(res, 400, { error: 'Passkey id does not match the registered credential.' });
+      const transports = Array.isArray(response.transports)
+        ? response.transports.filter(t => typeof t === 'string' && t.length <= 24).slice(0, 8)
+        : [];
+      const record = {
+        id,
+        publicKey: registration.publicKeyCose.toString('base64url'),
+        algorithm: registration.algorithm,
+        counter: registration.counter,
+        transports,
+        name: passkeyName(input.name),
+        createdAt: new Date().toISOString().slice(0, 10),
+      };
+      auth.passkeys.push(record);
+      try { saveConfig(); } catch {
+        auth.passkeys = auth.passkeys.filter(key => key.id !== id);
+        return json(res, 500, { error: 'Could not save the passkey. Check that the panel state directory is writable.' });
+      }
+      return json(res, 201, { ok: true, passkey: publicPasskey(record) });
+    }
+    if (req.method === 'DELETE' && pathname.startsWith('/api/passkeys/')) {
+      const id = safeDecode(pathname.slice('/api/passkeys/'.length));
+      if (!isB64Url(id, 512)) return json(res, 400, { error: 'Invalid passkey id.' });
+      const before = auth.passkeys;
+      auth.passkeys = auth.passkeys.filter(key => key.id !== id);
+      if (auth.passkeys.length === before.length) return json(res, 404, { error: 'Passkey not found.' });
+      try { saveConfig(); } catch {
+        auth.passkeys = before;
+        return json(res, 500, { error: 'Could not update the panel setup file. Check that the panel state directory is writable.' });
+      }
+      return json(res, 200, { ok: true });
+    }
     return json(res, 404, { error: 'API route not found.' });
   } catch (error) {
     if (error instanceof HttpError) return json(res, error.status, { error: error.message });
+    if (error instanceof webauthn.WebAuthnError) return json(res, error.status, { error: error.message });
     console.error(error);
     return json(res, 500, { error: 'Unexpected error.' });
   }
@@ -370,8 +646,9 @@ server.headersTimeout = 10000;
 server.requestTimeout = 660000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Database panel listening on http://0.0.0.0:${PORT}`);
-  console.log(credential ? 'Panel access key is configured.' : `First-run setup is available at http://0.0.0.0:${PORT}/`);
-  if (process.env.PANEL_TOKEN) console.log('Panel access key is provided by PANEL_TOKEN.');
+  console.log(auth.password ? 'Panel password is configured.' : `First-run setup is available at http://0.0.0.0:${PORT}/`);
+  if (auth.passkeys.length) console.log(`${auth.passkeys.length} passkey(s) configured for sign-in.`);
+  if (process.env.PANEL_TOKEN) console.log('Panel password is provided by PANEL_TOKEN.');
 });
 
 let shuttingDown = false;

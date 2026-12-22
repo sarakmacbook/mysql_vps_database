@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/mai
 No Git clone, npm install, or separate Docker Compose setup is needed. The installer sets up Docker if necessary, builds and starts Dockbase, and prints the panel URL.
 
 1. Open **`http://YOUR_SERVER_IP:3000`** on a trusted network.
-2. Create your panel access key in the first-run setup screen.
+2. Create your password (8 characters or more) in the first-run setup screen, then add a passkey if you want passwordless sign-in.
 3. Select a database, adjust its settings if needed, and click **Deploy**.
 
 To use another panel port, add `--port 8080` after the `-` and open `http://YOUR_SERVER_IP:8080` instead.
@@ -44,7 +44,9 @@ mysql://user:password@db-host:3306/p2p
 
 ## Panel features
 
-- **First-run setup** with scrypt-hashed access key stored in a persistent Docker volume (mode `0600`), or a `PANEL_TOKEN` from the environment.
+- **First-run setup** with a scrypt-hashed password (8 characters or more) stored in a persistent Docker volume (mode `0600`), or a `PANEL_TOKEN` from the environment.
+- **Passkey sign-in (WebAuthn):** register platform authenticators (fingerprint, face) and security keys from the Security page and sign in without the password. Ceremonies are verified server-side with signature counter clone detection; passkeys require HTTPS (or localhost).
+- **Session tokens:** signing in exchanges the password for an HMAC-signed session token (7-day expiry) so the raw password is not kept in the browser.
 - **Start, stop and restart** managed containers from the installations list; the list auto-refreshes while containers are in a transitional state.
 - **Security defaults:** Content-Security-Policy and other security headers on every response, `no-store` API responses, and per-IP rate limiting on the setup and authentication paths.
 - **Persistent data:** every engine gets a labeled named volume; removing a container never deletes its data.
@@ -86,9 +88,9 @@ curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/mai
 
 If you already have this repository checked out on the VPS, run `sudo python3 install.py` from its directory. This installs on an Ubuntu/Debian VPS. **It does not install Docker inside Railway or Render**; those platforms do not expose the Docker socket this panel needs.
 
-The installer prints the panel URL when it finishes. Open it on a trusted network and create your access key in the first-run setup screen. Setup is available only until the first key is created, and the key verifier is saved in a persistent Docker volume. If you selected port `8080`, open `http://YOUR_SERVER_IP:8080`.
+The installer prints the panel URL when it finishes. Open it on a trusted network and create your password in the first-run setup screen. Setup is available only until the first password (or passkey) exists, and the verifier is saved in a persistent Docker volume. If you selected port `8080`, open `http://YOUR_SERVER_IP:8080`.
 
-The install directory is `/opt/dockbase`. Re-running the installer updates an existing panel: `sudo python3 /opt/dockbase/install.py` (or `sudo /opt/dockbase/install.sh`). The installer uses `docker build` and `docker run` whether or not Docker Compose is installed. It recognizes a `dockbase-panel` container by its `dockbase.managed` label, its Docker Compose `panel` service, or by it running the `dockbase-panel:latest` image — so a panel built before labels existed is still updated automatically, with no extra flag. An existing panel is replaced using the same named config volume, preserving the panel key; database containers and their volumes are left untouched. `compose.yaml` remains available for existing manual Compose installations. The container mounts `/var/run/docker.sock` so it can provision database containers on the host.
+The install directory is `/opt/dockbase`. Re-running the installer updates an existing panel: `sudo python3 /opt/dockbase/install.py` (or `sudo /opt/dockbase/install.sh`). The installer uses `docker build` and `docker run` whether or not Docker Compose is installed. It recognizes a `dockbase-panel` container by its `dockbase.managed` label, its Docker Compose `panel` service, or by it running the `dockbase-panel:latest` image — so a panel built before labels existed is still updated automatically, with no extra flag. An existing panel is replaced using the same named config volume, preserving the panel password and passkeys; database containers and their volumes are left untouched. `compose.yaml` remains available for existing manual Compose installations. The container mounts `/var/run/docker.sock` so it can provision database containers on the host.
 
 If installation reports that a container named `dockbase-panel` exists but cannot verify it belongs to Dockbase, it will not delete it automatically. This happens when the container is not one of ours — it lacks the managed label and is not running our `dockbase-panel:latest` image (for example, an unrelated container that happens to use the same name). First inspect it with `sudo docker inspect dockbase-panel`. If it is an old Dockbase panel and you want the installer to replace it, use the explicit opt-in. This removes only that container (not any Docker volumes or other containers) and reuses the `dockbase-panel-config` volume if present. Any files stored only in the old container's writable layer will be lost, so inspect it and back up anything important before proceeding:
 
@@ -110,7 +112,7 @@ If the installer or panel reports a Docker daemon error such as `Cannot connect 
 
 ### Troubleshooting a VPS or Oracle Cloud installation
 
-A container in `Restarting` state cannot serve the panel. The installer prints the container's output and state automatically when startup fails; you can also check them yourself. Exit code 255 alone does not identify its cause: it means Docker lost track of how the container exited (a container runtime/shim failure), not that the panel application returned an error. The panel image starts Node directly rather than using the base image's shell entrypoint. If logs say `exec /usr/local/bin/node: operation not permitted` (or `permission denied`), the Node process itself cannot be started by the host container runtime. Rebuilding the panel alone usually will not fix that: check Docker/containerd and host filesystem/runtime logs, and ensure `/var/lib/docker` is not on a `noexec` mount. The installer already retries once with compatibility security profiles (`seccomp=unconfined`, `apparmor=unconfined` where AppArmor exists, and `no-new-privileges` dropped) for Ubuntu 16.04–20.04 hosts whose stock profiles cause this, and manual Compose installs carry the same profiles in `compose.yaml`. The panel mounts the host Docker socket (root-equivalent), so those profiles add no real protection for the panel container itself. If the panel still cannot start after that retry, the host Docker/containerd/kernel is too old for current images: upgrade Docker Engine/containerd or, preferably, move to a supported Ubuntu LTS and reinstall. Get diagnostics with `sudo docker version`, `sudo docker info`, `uname -a`, `df -h`, `findmnt -no TARGET,OPTIONS /var/lib/docker`, `sudo journalctl -u docker -n 100 --no-pager`, and `sudo journalctl -u containerd -n 100 --no-pager`. Do not delete Docker volumes while troubleshooting; they contain the panel key and database data. For the separate `docker-entrypoint.sh: operation not permitted` error, update the panel image by rerunning the installer; that wrapper is bypassed in the current image:
+A container in `Restarting` state cannot serve the panel. The installer prints the container's output and state automatically when startup fails; you can also check them yourself. Exit code 255 alone does not identify its cause: it means Docker lost track of how the container exited (a container runtime/shim failure), not that the panel application returned an error. The panel image starts Node directly rather than using the base image's shell entrypoint. If logs say `exec /usr/local/bin/node: operation not permitted` (or `permission denied`), the Node process itself cannot be started by the host container runtime. Rebuilding the panel alone usually will not fix that: check Docker/containerd and host filesystem/runtime logs, and ensure `/var/lib/docker` is not on a `noexec` mount. The installer already retries once with compatibility security profiles (`seccomp=unconfined`, `apparmor=unconfined` where AppArmor exists, and `no-new-privileges` dropped) for Ubuntu 16.04–20.04 hosts whose stock profiles cause this, and manual Compose installs carry the same profiles in `compose.yaml`. The panel mounts the host Docker socket (root-equivalent), so those profiles add no real protection for the panel container itself. If the panel still cannot start after that retry, the host Docker/containerd/kernel is too old for current images: upgrade Docker Engine/containerd or, preferably, move to a supported Ubuntu LTS and reinstall. Get diagnostics with `sudo docker version`, `sudo docker info`, `uname -a`, `df -h`, `findmnt -no TARGET,OPTIONS /var/lib/docker`, `sudo journalctl -u docker -n 100 --no-pager`, and `sudo journalctl -u containerd -n 100 --no-pager`. Do not delete Docker volumes while troubleshooting; they contain the panel credentials and database data. For the separate `docker-entrypoint.sh: operation not permitted` error, update the panel image by rerunning the installer; that wrapper is bypassed in the current image:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.sh | sudo bash
@@ -132,7 +134,7 @@ If the container is running, test the published port on the VPS (replace `5445` 
 curl -v --max-time 5 http://127.0.0.1:5445/api/health
 ```
 
-If the local health check succeeds but your browser cannot connect, check Ubuntu's firewall and the Oracle Cloud VCN security list or network security group for an ingress TCP rule for the selected port. Restrict the source to your trusted IPs. A cloud firewall rule will not fix a restarting container. Configure HTTPS before exposing the panel beyond a trusted network. Do not remove the `dockbase-panel-config` or database volumes to troubleshoot: they contain your panel key and database data. Review logs before sharing them and redact any secrets.
+If the local health check succeeds but your browser cannot connect, check Ubuntu's firewall and the Oracle Cloud VCN security list or network security group for an ingress TCP rule for the selected port. Restrict the source to your trusted IPs. A cloud firewall rule will not fix a restarting container. Configure HTTPS before exposing the panel beyond a trusted network. Do not remove the `dockbase-panel-config` or database volumes to troubleshoot: they contain your panel credentials and database data. Review logs before sharing them and redact any secrets.
 
 Existing installs keep their configured `PANEL_TOKEN` for compatibility. If you no longer have that key and want to use first-run setup instead, remove the `PANEL_TOKEN=...` line from `/opt/dockbase/.env` and rerun the installer. Only do this while the panel is reachable by trusted users; the first visitor to setup can claim the panel.
 
@@ -156,7 +158,7 @@ Ubuntu 16.04, 18.04, and 20.04 standard support has ended, so treat these paths 
 sudo /opt/dockbase/uninstall.sh
 ```
 
-It asks for confirmation, then removes the panel container and image (found by name or its `dockbase.managed` label, so both the Compose and `docker run` install paths are covered), all database containers created by the panel, their data volumes, cached database images, and the `/opt/dockbase` directory (including the access key). Run it straight from GitHub if the directory is already gone:
+It asks for confirmation, then removes the panel container and image (found by name or its `dockbase.managed` label, so both the Compose and `docker run` install paths are covered), all database containers created by the panel, their data volumes, cached database images, and the `/opt/dockbase` directory (including the panel password). Run it straight from GitHub if the directory is already gone:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/uninstall.sh | sudo bash
@@ -174,23 +176,44 @@ Options:
 
 Docker is only offered for removal when `install.sh` installed it. If Docker and the `/var/lib/docker` directory are removed, the panel is gone along with all of its data; anything else on the server that relied on Docker is erased too, so take backups first.
 
-For local development, install Node.js 20+ and Docker Engine, then run `npm start`. Open `http://YOUR_SERVER:3000` and create an access key in the first-run setup screen. The key must be at least 16 characters; its verifier is saved under `state/` (ignored by Git). To skip setup and configure a key manually, use `PANEL_TOKEN='use-a-long-random-secret-here' PORT=3000 npm start`.
+For local development, install Node.js 20+ and Docker Engine, then run `npm start`. Open `http://YOUR_SERVER:3000` and create a password in the first-run setup screen. The password must be at least 8 characters; its verifier is saved under `state/` (ignored by Git). After setup you can add a passkey from the Security page (passkeys need HTTPS or localhost). To skip setup and configure a password manually, use `PANEL_TOKEN='use-a-long-random-secret-here' PORT=3000 npm start`.
 
-The panel is privileged: it controls Docker and can create or remove containers. Put it behind HTTPS and a trusted network/reverse proxy, and keep the panel key private. During first-run setup, restrict access to a trusted network so an unintended visitor cannot claim the initial setup.
+The panel is privileged: it controls Docker and can create or remove containers. Put it behind HTTPS and a trusted network/reverse proxy, and keep the panel password private. During first-run setup, restrict access to a trusted network so an unintended visitor cannot claim the initial setup.
+
+## Sign-in: passwords and passkeys
+
+The panel supports two ways to sign in:
+
+- **Password.** First-run setup creates a password of at least 8 characters. Its scrypt verifier (with a per-install salt) is stored with mode `0600` in `state/panel-config.json` inside the `dockbase-panel-config` volume. Signing in exchanges the password for an HMAC-signed session token that expires after 7 days; the browser keeps only that token, never the password. For API use the raw password still works as `Authorization: Bearer <password>`, and `PANEL_TOKEN` keeps its existing behavior.
+- **Passkeys (WebAuthn).** From **Security → Add a passkey**, register a platform authenticator (fingerprint, face, PIN) or a security key; the panel offers one right after first-run setup too. On the sign-in screen choose **Sign in with a passkey**. Verification happens server-side: challenge/response, origin and RP ID checks, attestation parsing (CBOR/COSE, no dependencies), and signature counter clone detection. Removing the last passkey simply returns the panel to password sign-in.
+
+Passkey notes:
+
+- Browsers only expose WebAuthn in a **secure context**: use HTTPS (recommended, via a reverse proxy) or `localhost` for development. Password sign-in keeps working over plain HTTP on a trusted network.
+- The relying-party ID is derived from the hostname you use to open the panel, or from `PANEL_RP_ID` when set. Register and sign in from the same hostname — a passkey registered on `panel.example.com` will not verify when the panel is opened by IP.
+- `PANEL_ORIGINS` (comma-separated exact origins such as `https://panel.example.com`) pins accepted client-data origins when the panel sits behind a proxy that rewrites `Host`.
+- Only passkey public keys are stored on the server, in the same panel setup file as the password verifier. The private key never leaves your device.
 
 ## Panel API reference
 
-Every endpoint except `/api/health`, `/api/setup-status` and `/api/setup` requires the panel access key:
+Every endpoint except `/api/health`, `/api/setup-status`, `/api/setup`, `/api/login`, and the two `/api/passkey/login/*` endpoints requires authentication — the password, a session token, or `PANEL_TOKEN` as the Bearer value:
 
 ```sh
-curl -H "Authorization: Bearer <panel-key>" http://HOST:3000/api/databases
+curl -H "Authorization: Bearer <password-or-session-token>" http://HOST:3000/api/databases
 ```
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/health` | Liveness probe (no auth) |
-| GET | `/api/setup-status` | Whether first-run setup is required (no auth) |
-| POST | `/api/setup` | Claim the panel with the first key; available only until one exists (rate limited) |
+| GET | `/api/setup-status` | Whether first-run setup is required and which sign-in methods are configured (no auth) |
+| POST | `/api/setup` | Claim the panel with the first password (8+ characters); available only until one exists (rate limited). Returns a session token |
+| POST | `/api/login` | Exchange the password for a session token (rate limited) |
+| POST | `/api/passkey/login/options` | Begin passkey sign-in; returns a WebAuthn challenge (no auth, rate limited) |
+| POST | `/api/passkey/login/verify` | Complete passkey sign-in; returns a session token (no auth, rate limited) |
+| POST | `/api/passkey/register/options` | Begin registering a passkey (auth required) |
+| POST | `/api/passkey/register/verify` | Complete passkey registration (auth required) |
+| GET | `/api/passkeys` | List registered passkeys (auth required) |
+| DELETE | `/api/passkeys/:id` | Remove a passkey (auth required) |
 | GET | `/api/databases` | Engine catalog |
 | GET | `/api/installations` | List managed containers |
 | POST | `/api/installations` | Deploy an engine — `{"type":"mysql","name":"p2p","port":3306}` (all fields optional except `type`) |
@@ -201,7 +224,7 @@ curl -H "Authorization: Bearer <panel-key>" http://HOST:3000/api/databases
 
 Lifecycle and delete actions apply only to containers labeled `database-panel.managed=true`.
 
-Error codes: `400` invalid input · `401` invalid panel key · `404` unknown route or unmanaged container · `409` Docker name/port conflict or a leftover data volume from a removed container · `413` request body too large · `429` rate limited (check `Retry-After`) · `502` Docker daemon or timeout error.
+Error codes: `400` invalid input · `401` invalid password, session, or passkey · `404` unknown route or unmanaged container · `409` Docker name/port conflict, a leftover data volume from a removed container, or an already registered passkey · `413` request body too large · `429` rate limited (check `Retry-After`) · `502` Docker daemon or timeout error.
 
 ## Railway and Render configuration
 
@@ -221,7 +244,7 @@ If you want a managed PostgreSQL database on Railway or Render, create a Postgre
 - Generated connection URLs are shown immediately after install and kept in the current browser tab’s session storage for convenience. They are not saved by this panel on the server. Copy and store them securely.
 - Credentials are applied as Docker environment variables during initialization. For MySQL/MariaDB the application user gets the displayed password, while the database root user gets a separate random password that is not shown.
 - Persisted data lives in named Docker volumes (`<container-name>-data`) labeled `database-panel.managed=true`. Back up those volumes using your normal Docker backup procedure.
-- The panel does not terminate TLS itself. Put it behind HTTPS (a reverse proxy or the installer's trusted-network expectation) so the access key and connection URLs are never sent over plaintext HTTP.
+- The panel does not terminate TLS itself. Put it behind HTTPS (a reverse proxy or the installer's trusted-network expectation) so the password, session tokens, and connection URLs are never sent over plaintext HTTP.
 
 ## Tests
 

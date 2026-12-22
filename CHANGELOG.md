@@ -4,7 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Passkey (WebAuthn) setup and sign-in: register platform authenticators and security keys from the new **Security** page (also offered right after first-run setup) and sign in without the password. Server-side verification is dependency-free — a minimal CBOR/COSE decoder plus signature checks (ES256/ES384/ES512, RS256/RS384/RS512, EdDSA), RP ID and origin validation, single-use challenges, and signature counter clone detection. Only public keys are stored, in the panel setup file. Browsers require HTTPS (or localhost) for passkeys; `PANEL_RP_ID` and `PANEL_ORIGINS` can pin the relying-party ID and accepted origins behind reverse proxies.
+- `POST /api/login` exchanges the password for an HMAC-signed session token (7-day expiry, signed with a secret persisted in the panel setup file), and passkey sign-in issues the same tokens — the browser no longer keeps the raw password after sign-in. The raw password remains accepted as a `Bearer` value for API compatibility, and `PANEL_TOKEN` keeps its existing behavior.
+- New endpoints: `/api/login`, `/api/passkey/login/options`, `/api/passkey/login/verify`, `/api/passkey/register/options`, `/api/passkey/register/verify`, `GET /api/passkeys`, and `DELETE /api/passkeys/:id`. `/api/setup-status` now also reports `passwordLogin` and `passkeyLogin`, and `/api/setup` returns a session token.
+
 ### Changed
+
+- First-run setup now accepts simple passwords of 8 characters or more (previously an access key of at least 16 characters). Existing stored access keys keep working as passwords.
+- The panel setup file moved to version 2 (`password`, `userId`, `sessionSecret`, `passkeys`); version 1 files are recognized and upgraded in place. A corrupt or unreadable setup file still fails closed at startup.
 
 - Database ports are now documented and labeled as open to the public; the guidance to restrict them to trusted IPs in the VPS firewall was removed from the README, SECURITY.md, installer output, and deploy dialog.
 
