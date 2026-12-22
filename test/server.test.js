@@ -37,3 +37,11 @@ test('deployment rejects unknown engines and unsafe names before Docker is calle
   assert.equal(unsafe.status, 400);
   assert.match((await unsafe.json()).error, /Container name/);
 });
+test('redis deployment rejects a database that is not a number from 0 to 15', async () => {
+  const headers = { authorization: `Bearer ${key}`, 'content-type': 'application/json' };
+  for (const database of ['0hb', '16', 'p2p']) {
+    const response = await fetch(`${base}/api/installations`, { method: 'POST', headers, body: JSON.stringify({ type: 'redis', database }) });
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, /0 to 15/);
+  }
+});

@@ -573,6 +573,11 @@ async function route(req, res) {
       const database = safeName(input.database ?? db.defaultDb, 'Database name');
       const username = safeName(input.username ?? db.defaultUser, 'Username');
       const host = safeHost(input.host ?? 'db-host');
+      // Redis has no named databases: the URL path is a database number, and
+      // anything else (e.g. "0hb") makes clients reject the connection URL.
+      if (input.type === 'redis' && !/^(?:[0-9]|1[0-5])$/.test(database)) {
+        return json(res, 400, { error: 'Redis database must be a number from 0 to 15.' });
+      }
       const port = Number(input.port ?? db.port);
       if (!Number.isInteger(port) || port < 1 || port > 65535) return json(res, 400, { error: 'Port must be between 1 and 65535.' });
       // The MySQL/MariaDB images refuse to start when the application user is

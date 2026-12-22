@@ -135,6 +135,18 @@ function deployStatus(name) {
       return data;
     });
 }
+// After a dropped request the connection is often still down for a few
+// seconds, so keep asking before giving up on recovering the credentials.
+async function recoverDeployStatus(name) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return await deployStatus(name); }
+    catch (error) {
+      if (error.name !== 'TypeError') throw error;
+      if (attempt >= 8) throw new Error('Lost the connection to the panel. The database may still be deploying: reload this page and check Overview. If it keeps happening, check that the panel is running (docker logs dockbase-panel).');
+      await new Promise(resolve => setTimeout(resolve, 2500));
+    }
+  }
+}
 function ackDeploy(name) {
   fetch(`/api/installations/${encodeURIComponent(name)}/deploy`, { method: 'DELETE', headers: { authorization: `Bearer ${state.token}` } }).catch(() => {});
 }
@@ -162,7 +174,7 @@ async function pollDeployResult(name, onProgress) {
 function openDeploy(type) {
   const db = state.databases.find(item => item.id === type);
   if (!db) return;
-  showModal(`<div class="engine-icon ${db.color}">${escapeHtml(db.icon)}</div><h2 id="modal-title">Deploy ${escapeHtml(db.name)}</h2><p class="modal-subtitle">A secure password is generated automatically. The container will restart with Docker.</p><form id="deploy-form"><div class="form-grid"><div class="field"><label for="container-name">Container name</label><input id="container-name" name="name" value="${type}-p2p" required pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*" maxlength="40"></div><div class="field"><label for="database-name">Database name</label><input id="database-name" name="database" value="${type === 'redis' ? '0' : 'p2p'}" required pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*" maxlength="40"></div><div class="field"><label for="username">Username</label><input id="username" name="username" value="${type === 'redis' ? 'default' : 'p2p'}" required pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*" maxlength="40"></div><div class="field"><label for="port">Public port</label><input id="port" name="port" type="number" value="${db.port}" min="1" max="65535" required></div><div class="field wide"><label for="host">Connection host</label><input id="host" name="host" value="${escapeHtml(location.hostname || 'db-host')}" required><span class="field-hint">Shown in your connection URL. Use this server’s public IP or domain when connecting remotely.</span></div><div class="form-warning">⚠ The database port is published on all network interfaces and is open to the public.</div></div><div class="modal-error" id="deploy-error"></div><div class="modal-actions"><button class="cancel-btn" type="button" id="cancel-deploy">Cancel</button><button class="primary-btn modal-submit" type="submit">Deploy container <span>↗</span></button></div></form>`);
+  showModal(`<div class="engine-icon ${db.color}">${escapeHtml(db.icon)}</div><h2 id="modal-title">Deploy ${escapeHtml(db.name)}</h2><p class="modal-subtitle">A secure password is generated automatically. The container will restart with Docker.</p><form id="deploy-form"><div class="form-grid"><div class="field"><label for="container-name">Container name</label><input id="container-name" name="name" value="${type}-p2p" required pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*" maxlength="40"></div><div class="field"><label for="database-name">${type === 'redis' ? 'Database number (0–15)' : 'Database name'}</label><input id="database-name" name="database" ${type === 'redis' ? 'type="number" value="0" min="0" max="15" step="1" required' : 'value="p2p" required pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*" maxlength="40"'}></div><div class="field"><label for="username">Username</label><input id="username" name="username" value="${type === 'redis' ? 'default' : 'p2p'}" required pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*" maxlength="40"></div><div class="field"><label for="port">Public port</label><input id="port" name="port" type="number" value="${db.port}" min="1" max="65535" required></div><div class="field wide"><label for="host">Connection host</label><input id="host" name="host" value="${escapeHtml(location.hostname || 'db-host')}" required><span class="field-hint">Shown in your connection URL. Use this server’s public IP or domain when connecting remotely.</span></div><div class="form-warning">⚠ The database port is published on all network interfaces and is open to the public.</div></div><div class="modal-error" id="deploy-error"></div><div class="modal-actions"><button class="cancel-btn" type="button" id="cancel-deploy">Cancel</button><button class="primary-btn modal-submit" type="submit">Deploy container <span>↗</span></button></div></form>`);
   $('#cancel-deploy').onclick = closeModal;
   $('#deploy-form').onsubmit = async event => {
     event.preventDefault();
@@ -210,7 +222,7 @@ function openDeploy(type) {
       if (networkFailure && !error.authFailure) {
         try {
           submit.textContent = 'Checking whether the deploy started…';
-          const status = await deployStatus(payload.name);
+          const status = await recoverDeployStatus(payload.name);
           if (status && status.status === 'done') { finish(status.result); return; }
           if (status && status.status === 'error') message = status.error || 'Deployment failed.';
           else if (status && status.status === 'starting') {
