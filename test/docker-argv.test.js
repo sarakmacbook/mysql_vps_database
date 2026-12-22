@@ -93,6 +93,10 @@ test('deployment labels its data volume so it can be uninstalled completely', as
   assert.match(run, /--label database-panel\.managed=true/);
   assert.match(run, /--volume mysql-test-data:\/var\/lib\/mysql/);
   assert.doesNotMatch(run, /--mount/);
+  // A client that received the deploy result acknowledges delivery, which
+  // clears the in-memory pickup record (later deploys of this name then see
+  // only the leftover volume, not the previous result).
+  await fetch(`${base}/api/installations/mysql-test/deploy`, { method: 'DELETE', headers: { authorization: `Bearer ${key}` } });
 });
 
 test('removing a database only deletes the container and keeps its volume', async () => {

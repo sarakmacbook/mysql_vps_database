@@ -367,6 +367,91 @@ function sendFile(req, res, filename, contentType) {
     res.end(req.method === 'HEAD' ? undefined : data);
   });
 }
+// --- Deployments ------------------------------------------------------------
+// A first deploy has to pull the image, which can take several minutes. Safari
+// aborts fetches that see no response for ~60 seconds ("Load failed"), and idle
+// NAT/firewall timeouts kill silent connections even earlier — losing the
+// generated credentials with the response. So a deploy runs in the background:
+// the POST answers within a short sync window with the classic 201 when Docker
+// finishes fast (API compatibility), or 202 while the pull runs. The client
+// then polls GET /api/installations/:name/deploy and acknowledges delivery
+// with DELETE, which drops the credentials from memory. Results not picked up
+// are pruned after 15 minutes.
+const DEPLOY_SYNC_WINDOW_MS = (() => {
+  const parsed = Number(process.env.DEPLOY_SYNC_WINDOW_MS ?? 20000);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 60000 ? parsed : 20000;
+})();
+const DEPLOY_RESULT_TTL_MS = 15 * 60 * 1000;
+const pendingDeploys = new Map();
+function pruneDeploys() {
+  for (const [key, entry] of pendingDeploys) if (Date.now() - entry.startedAt > DEPLOY_RESULT_TTL_MS) pendingDeploys.delete(key);
+}
+function startDeploy({ db, type, name, database, username, host, port }) {
+  pruneDeploys();
+  const existing = pendingDeploys.get(name);
+  if (existing && existing.status === 'starting') throw new HttpError(409, `A deployment named "${name}" is already in progress. Wait for it to finish, or choose a different container name.`);
+  if (existing && existing.status === 'done') return { pickup: existing }; // A result is awaiting pickup: return it instead of deploying again.
+  const entry = { name, status: 'starting', result: null, error: null, startedAt: Date.now() };
+  pendingDeploys.set(name, entry);
+  const settled = (async () => {
+    try {
+      const password = crypto.randomBytes(18).toString('base64url');
+      const rootPassword = crypto.randomBytes(24).toString('base64url');
+      const volumeName = `${name}-data`;
+      // A leftover volume from a removed container still holds the old data
+      // and credentials: the database image would skip initialization, so the
+      // new password shown here would not work and the user could not connect.
+      // Refuse with guidance instead of deploying a broken database.
+      let volumeExists = false;
+      try {
+        await docker(['volume', 'inspect', volumeName]);
+        volumeExists = true;
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 404) throw error;
+      }
+      if (volumeExists) {
+        // Tailor the message: is there a live container with this name?
+        let containerExists = false;
+        try {
+          await docker(['inspect', '--type', 'container', '--format', '{{.Id}}', name]);
+          containerExists = true;
+        } catch (error) {
+          if (!(error instanceof HttpError) || error.status !== 404) throw error;
+        }
+        throw new HttpError(409, containerExists
+          ? `A container named "${name}" already exists. Remove it first, or choose a different container name.`
+          : `A data volume (${volumeName}) already exists from a previously removed container. Redeploying would reuse its data and original credentials, so the new password would not apply. Choose a different container name, or permanently delete the old data first with: docker volume rm ${volumeName}`);
+      }
+      // Create the volume separately so it is labeled for complete uninstall on every Docker version (label support since 1.13).
+      // Volume creation is idempotent: another client may have created the
+      // name since inspect. Verify our unique label before using the volume.
+      const deployId = crypto.randomBytes(16).toString('hex');
+      await docker(['volume', 'create', '--label', 'database-panel.managed=true', '--label', `database-panel.type=${type}`, '--label', `database-panel.deploy-id=${deployId}`, volumeName]);
+      const owner = await docker(['volume', 'inspect', '--format', '{{ index .Labels "database-panel.deploy-id" }}', volumeName]);
+      if (owner !== deployId) {
+        throw new HttpError(409, `Data volume ${volumeName} was created concurrently. Choose a different container name.`);
+      }
+      const args = ['run', '-d', '--name', name, '--restart', 'unless-stopped', '--label', 'database-panel.managed=true', '--label', `database-panel.type=${type}`, '--publish', `${port}:${db.port}`, '--volume', `${volumeName}:${db.dataPath}`];
+      for (const env of db.env(database, username, password, rootPassword)) args.push('--env', env);
+      args.push('--env', `TZ=${process.env.TZ || 'UTC'}`);
+      args.push(db.image);
+      if (db.args) args.push(...db.args(password));
+      // Preserve the volume even on failure: a timed-out Docker command may
+      // already have started a container or written data to it.
+      const id = await docker(args, 600000);
+      const connectionString = db.url(username, password, host, port, database);
+      entry.status = 'done';
+      entry.result = { id: id.slice(0, 12), name, type, database, username, password, host, port, image: db.image, connectionString, status: 'starting' };
+      return entry.result;
+    } catch (error) {
+      entry.status = 'error';
+      entry.error = error instanceof HttpError ? error.message : 'Unexpected error.';
+      throw error;
+    }
+  })().then(value => ({ ok: true, value }), error => ({ ok: false, error }));
+  return { entry, settled };
+}
+
 async function route(req, res) {
   const pathname = new URL(req.url, 'http://localhost').pathname;
   if (req.method === 'GET' && pathname === '/api/health') return json(res, 200, { ok: true });
@@ -496,52 +581,37 @@ async function route(req, res) {
       if (db.reservedUser && username === db.reservedUser) {
         return json(res, 400, { error: `Username "${db.reservedUser}" is reserved for the database root user. Choose a different username.` });
       }
-      const password = crypto.randomBytes(18).toString('base64url');
-      const rootPassword = crypto.randomBytes(24).toString('base64url');
-      const volumeName = `${name}-data`;
-      // A leftover volume from a removed container still holds the old data
-      // and credentials: the database image would skip initialization, so the
-      // new password shown here would not work and the user could not connect.
-      // Refuse with guidance instead of deploying a broken database.
-      let volumeExists = false;
+      let deploy;
       try {
-        await docker(['volume', 'inspect', volumeName]);
-        volumeExists = true;
+        deploy = startDeploy({ db, type: input.type, name, database, username, host, port });
       } catch (error) {
-        if (!(error instanceof HttpError) || error.status !== 404) throw error;
+        return json(res, error.status || 400, { error: error.message });
       }
-      if (volumeExists) {
-        // Tailor the message: is there a live container with this name?
-        let containerExists = false;
-        try {
-          await docker(['inspect', '--type', 'container', '--format', '{{.Id}}', name]);
-          containerExists = true;
-        } catch (error) {
-          if (!(error instanceof HttpError) || error.status !== 404) throw error;
-        }
-        return json(res, 409, { error: containerExists
-          ? `A container named "${name}" already exists. Remove it first, or choose a different container name.`
-          : `A data volume (${volumeName}) already exists from a previously removed container. Redeploying would reuse its data and original credentials, so the new password would not apply. Choose a different container name, or permanently delete the old data first with: docker volume rm ${volumeName}` });
-      }
-      // Create the volume separately so it is labeled for complete uninstall on every Docker version (label support since 1.13).
-      // Volume creation is idempotent: another client may have created the
-      // name since inspect. Verify our unique label before using the volume.
-      const deployId = crypto.randomBytes(16).toString('hex');
-      await docker(['volume', 'create', '--label', 'database-panel.managed=true', '--label', `database-panel.type=${input.type}`, '--label', `database-panel.deploy-id=${deployId}`, volumeName]);
-      const owner = await docker(['volume', 'inspect', '--format', '{{ index .Labels "database-panel.deploy-id" }}', volumeName]);
-      if (owner !== deployId) {
-        return json(res, 409, { error: `Data volume ${volumeName} was created concurrently. Choose a different container name.` });
-      }
-      const args = ['run', '-d', '--name', name, '--restart', 'unless-stopped', '--label', 'database-panel.managed=true', '--label', `database-panel.type=${input.type}`, '--publish', `${port}:${db.port}`, '--volume', `${volumeName}:${db.dataPath}`];
-      for (const env of db.env(database, username, password, rootPassword)) args.push('--env', env);
-      args.push('--env', `TZ=${process.env.TZ || 'UTC'}`);
-      args.push(db.image);
-      if (db.args) args.push(...db.args(password));
-      // Preserve the volume even on failure: a timed-out Docker command may
-      // already have started a container or written data to it.
-      const id = await docker(args, 600000);
-      const connectionString = db.url(username, password, host, port, database);
-      return json(res, 201, { id: id.slice(0, 12), name, type: input.type, database, username, password, host, port, image: db.image, connectionString, status: 'starting' });
+      if (deploy.pickup) return json(res, 201, deploy.pickup.result);
+      // Answer while Docker is still working when the image pull is slow, so
+      // browser request timeouts never eat the response with the credentials.
+      const outcome = await Promise.race([
+        deploy.settled,
+        new Promise(resolve => setTimeout(() => resolve(null), DEPLOY_SYNC_WINDOW_MS).unref()),
+      ]);
+      if (outcome === null) return json(res, 202, { name, type: input.type, status: 'starting' });
+      if (outcome.ok) return json(res, 201, outcome.value);
+      const error = outcome.error;
+      return json(res, error instanceof HttpError ? error.status : 500, { error: error instanceof HttpError ? error.message : 'Unexpected error.' });
+    }
+    if (req.method === 'GET' && /^\/api\/installations\/[^/]+\/deploy$/.test(pathname)) {
+      const name = safeName(safeDecode(pathname.slice('/api/installations/'.length, -'/deploy'.length)), 'Container name');
+      pruneDeploys();
+      const entry = pendingDeploys.get(name);
+      if (!entry) return json(res, 404, { error: 'No deployment is in progress for this name.' });
+      if (entry.status === 'done') return json(res, 200, { name, status: 'done', result: entry.result });
+      if (entry.status === 'error') return json(res, 200, { name, status: 'error', error: entry.error });
+      return json(res, 200, { name, status: 'starting' });
+    }
+    if (req.method === 'DELETE' && /^\/api\/installations\/[^/]+\/deploy$/.test(pathname)) {
+      const name = safeName(safeDecode(pathname.slice('/api/installations/'.length, -'/deploy'.length)), 'Container name');
+      pendingDeploys.delete(name);
+      return json(res, 200, { ok: true });
     }
     if (req.method === 'DELETE' && pathname.startsWith('/api/installations/')) {
       const name = safeName(safeDecode(pathname.slice('/api/installations/'.length)), 'Container name');
@@ -641,7 +711,11 @@ const server = http.createServer((req, res) => {
     else res.end();
   });
 });
-server.headersTimeout = 10000;
+// Keep idle connections open longer than browsers and reverse proxies pool
+// them (Node's 5s default makes Safari reuse dead sockets, which surfaces as
+// "Load failed" on the next request). headersTimeout must exceed this.
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 70000;
 // Deployments can take a while (image pulls); the Docker timeout bounds them.
 server.requestTimeout = 660000;
 server.listen(PORT, '0.0.0.0', () => {
