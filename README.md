@@ -49,6 +49,7 @@ mysql://user:password@db-host:3306/p2p
 - **Session tokens:** signing in exchanges the password for an HMAC-signed session token (7-day expiry) so the raw password is not kept in the browser.
 - **Start, stop and restart** managed containers from the installations list; the list auto-refreshes while containers are in a transitional state.
 - **Security defaults:** Content-Security-Policy and other security headers on every response, `no-store` API responses, and per-IP rate limiting on the setup and authentication paths.
+- **Resilient deploys:** long image pulls never break the request — the panel answers immediately, delivers the generated credentials by polling, and recovers them even if the browser connection drops mid-deploy.
 - **Persistent data:** every engine gets a labeled named volume; removing a container never deletes its data.
 - **Sensible failure modes:** Docker errors surface as `502` with the daemon's message, name/port conflicts as `409`, and invalid input as `400` before Docker is ever called.
 
@@ -138,6 +139,8 @@ If the local health check succeeds but your browser cannot connect, check Ubuntu
 
 Existing installs keep their configured `PANEL_TOKEN` for compatibility. If you no longer have that key and want to use first-run setup instead, remove the `PANEL_TOKEN=...` line from `/opt/dockbase/.env` and rerun the installer. Only do this while the panel is reachable by trusted users; the first visitor to setup can claim the panel.
 
+If a deploy fails with a network error in the browser (for example Safari's *"Load failed"* or Chrome's *"Failed to fetch"*), the request may have been aborted while the image was still pulling. Current versions avoid this by returning immediately and polling for the result (see [How deploy results are delivered](#how-deploy-results-are-delivered)); if you see it on an older panel, [upgrade](#upgrading-dockbase). If the connection dropped mid-deploy, the panel recovers the result automatically — and if the worst happens, the container may still have been created: check the Overview list, remove it, and deploy again for fresh credentials.
+
 ### Older releases (Ubuntu 16.04, 18.04, 20.04; Debian 9/10)
 
 The installer adapts to end-of-life and older releases:
@@ -149,6 +152,31 @@ The installer adapts to end-of-life and older releases:
 - **Volume labels:** volumes use `docker volume create --label` rather than the newer `--mount ...,volume-label=` option. This keeps volume management compatible across supported Docker Engines; engines older than 20.10 are rejected for runtime compatibility.
 
 Ubuntu 16.04, 18.04, and 20.04 standard support has ended, so treat these paths as best-effort, not a guarantee of upstream package availability. Ubuntu 16.04 only needs an OS upgrade if Docker's xenial repository (20.10-series, frozen in 2021) or its kernel cannot run current images at all — the installer now reaches that frozen 20.10 engine and retries with compatibility profiles before giving up, and says so if even that fails. Note the panel starting does not guarantee every database engine will: images such as `mysql:8.4` and `mongo:8` expect much newer kernels than Ubuntu 16.04's, while the Alpine-based engines (`postgres:17-alpine`, `redis:7-alpine`) are the most likely to run there. Do not delete Docker volumes while upgrading; they may contain existing database and panel data.
+
+## Upgrading Dockbase
+
+To upgrade an existing installation to the latest version, re-run the same one-command installer. It downloads the current panel code, rebuilds the `dockbase-panel:latest` image, and replaces only the panel container:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sarakmacbook/mysql_vps_database/main/install.py | sudo python3 -
+```
+
+If `/opt/dockbase` still holds the previous install, `sudo /opt/dockbase/install.sh` (or `sudo python3 /opt/dockbase/install.py`) does the same without re-downloading the installer. Use `--port`/`--install-dir` again if you used them originally.
+
+What an upgrade preserves:
+
+- The panel setup file in the `dockbase-panel-config` Docker volume — your password, passkeys, and session signing secret. You stay signed in and do not need to redo first-run setup.
+- `/opt/dockbase/.env` with your `PANEL_PORT`, `PANEL_TOKEN`, and any other variables.
+- Every database container and its data volume. The installer never touches database workloads.
+
+What changes: the panel image is rebuilt from the current code and the panel container is replaced. After the upgrade, reload the panel in your browser (a hard refresh may be needed to pick up new UI files). If the panel does not come up, inspect `sudo docker logs --tail 100 dockbase-panel`.
+
+Other install styles:
+
+- **Manual Compose installs:** `cd /opt/dockbase && sudo docker compose build && sudo docker compose up -d` (or `docker-compose` on older hosts).
+- **Source checkouts:** `git pull`, then restart the process (`npm start` or your process manager).
+
+Upgrading is idempotent: running the installer again is safe and simply rebuilds and replaces the panel container.
 
 ## Complete uninstall
 
@@ -216,7 +244,9 @@ curl -H "Authorization: Bearer <password-or-session-token>" http://HOST:3000/api
 | DELETE | `/api/passkeys/:id` | Remove a passkey (auth required) |
 | GET | `/api/databases` | Engine catalog |
 | GET | `/api/installations` | List managed containers |
-| POST | `/api/installations` | Deploy an engine — `{"type":"mysql","name":"p2p","port":3306}` (all fields optional except `type`) |
+| POST | `/api/installations` | Deploy an engine — `{"type":"mysql","name":"p2p","port":3306}` (all fields optional except `type`). Returns `201` with the credentials when Docker finishes quickly, or `202 {"name":…,"status":"starting"}` while a slow image pull runs (see below) |
+| GET | `/api/installations/:name/deploy` | Poll a running deploy: `{"status":"starting"}`, `{"status":"done","result":{…credentials…}}`, or `{"status":"error","error":…}` |
+| DELETE | `/api/installations/:name/deploy` | Acknowledge delivery of a deploy result; drops the credentials from the server's memory |
 | POST | `/api/installations/:name/start` | Start a managed container |
 | POST | `/api/installations/:name/stop` | Stop a managed container |
 | POST | `/api/installations/:name/restart` | Restart a managed container |
@@ -225,6 +255,16 @@ curl -H "Authorization: Bearer <password-or-session-token>" http://HOST:3000/api
 Lifecycle and delete actions apply only to containers labeled `database-panel.managed=true`.
 
 Error codes: `400` invalid input · `401` invalid password, session, or passkey · `404` unknown route or unmanaged container · `409` Docker name/port conflict, a leftover data volume from a removed container, or an already registered passkey · `413` request body too large · `429` rate limited (check `Retry-After`) · `502` Docker daemon or timeout error.
+
+### How deploy results are delivered
+
+A first deploy must pull the image, which can take minutes. Holding the HTTP response open for that long makes browsers abort the request (Safari reports *"Load failed"* after about 60 seconds) and the generated credentials would be lost with it. Instead:
+
+1. `POST /api/installations` validates the request, starts the deploy in the background, and answers immediately: `201` with the credentials when Docker finishes within a short window (the classic contract, used by scripts), or `202 {"status":"starting"}` while the image pulls.
+2. Poll `GET /api/installations/:name/deploy` every few seconds until `"status":"done"` — the response's `result` carries the same fields as a `201` body, credentials included. `"status":"error"` carries the failure message.
+3. `DELETE /api/installations/:name/deploy` acknowledges that the result was delivered; the server then drops the credentials from memory. Results that are never picked up expire after 15 minutes.
+
+The web UI follows this flow automatically (and recovers the result if the connection drops mid-request). Re-posting a deploy whose result is still awaiting pickup returns the stored result instead of deploying again.
 
 ## Railway and Render configuration
 
@@ -241,7 +281,7 @@ If you want a managed PostgreSQL database on Railway or Render, create a Postgre
 
 - Database ports are published on all host interfaces and are open to the public so clients can connect using the displayed host and port.
 - The host field changes the connection URL shown in the UI; it does not configure DNS or the firewall. Enter the IP address or DNS name clients should use.
-- Generated connection URLs are shown immediately after install and kept in the current browser tab’s session storage for convenience. They are not saved by this panel on the server. Copy and store them securely.
+- Generated connection URLs are shown immediately after install and kept in the current browser tab’s session storage for convenience. They are never written to disk by the panel: the server holds a deploy result in memory only until your browser acknowledges receipt (or for 15 minutes at most). Copy and store them securely.
 - Credentials are applied as Docker environment variables during initialization. For MySQL/MariaDB the application user gets the displayed password, while the database root user gets a separate random password that is not shown.
 - Persisted data lives in named Docker volumes (`<container-name>-data`) labeled `database-panel.managed=true`. Back up those volumes using your normal Docker backup procedure.
 - The panel does not terminate TLS itself. Put it behind HTTPS (a reverse proxy or the installer's trusted-network expectation) so the password, session tokens, and connection URLs are never sent over plaintext HTTP.

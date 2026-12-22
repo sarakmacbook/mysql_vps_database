@@ -114,6 +114,51 @@ function closeModal() {
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !$('#modal-backdrop').classList.contains('hidden')) closeModal();
 });
+// --- Deploy progress (long image pulls) ------------------------------------
+// Deploys answer immediately with 202 while Docker pulls the image; the result
+// (with the generated credentials) is fetched by polling and acknowledged with
+// DELETE so the server drops it from memory. If the request fails at the
+// network level, the deploy may still have started — recover the result
+// instead of losing the credentials.
+function deployStatus(name) {
+  return fetch(`/api/installations/${encodeURIComponent(name)}/deploy`, { headers: { authorization: `Bearer ${state.token}` } })
+    .then(async response => {
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 404) return null;
+      if (response.status === 401) {
+        const error = new Error(data.error || 'Sign in required.');
+        error.authFailure = true;
+        lock();
+        throw error;
+      }
+      if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
+      return data;
+    });
+}
+function ackDeploy(name) {
+  fetch(`/api/installations/${encodeURIComponent(name)}/deploy`, { method: 'DELETE', headers: { authorization: `Bearer ${state.token}` } }).catch(() => {});
+}
+async function pollDeployResult(name, onProgress) {
+  const startedAt = Date.now();
+  let missing = 0;
+  while (Date.now() - startedAt < 15 * 60 * 1000) {
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    let status;
+    try { status = await deployStatus(name); }
+    catch (error) { if (error.authFailure) throw error; continue; }
+    if (!status) {
+      missing += 1;
+      if (missing >= 12) throw new Error('The deployment record was lost (the panel may have restarted). Check the Overview list: if the container appeared, remove it and deploy again for fresh credentials.');
+      continue;
+    }
+    missing = 0;
+    if (status.status === 'done') return status.result;
+    if (status.status === 'error') throw new Error(status.error || 'Deployment failed.');
+    if (onProgress) onProgress(Math.round((Date.now() - startedAt) / 1000));
+  }
+  throw new Error('Deployment is taking too long. It may still finish — check the Overview list in a few minutes.');
+}
+
 function openDeploy(type) {
   const db = state.databases.find(item => item.id === type);
   if (!db) return;
@@ -126,16 +171,66 @@ function openDeploy(type) {
     const submit = event.currentTarget.querySelector('[type="submit"]');
     submit.disabled = true; submit.textContent = 'Starting container…';
     $('#deploy-error').textContent = '';
-    try {
-      const result = await api('/api/installations', { method: 'POST', body: JSON.stringify(payload) });
+    const finish = (result) => {
       sessionStorage.setItem(`connection:${result.name}`, result.connectionString);
-      renderResult(result); await refreshInstallations();
-    } catch (error) { $('#deploy-error').textContent = error.message; submit.disabled = false; submit.innerHTML = 'Deploy container <span>↗</span>'; }
+      ackDeploy(result.name);
+      renderResult(result);
+      refreshInstallations();
+    };
+    try {
+      const response = await fetch('/api/installations', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        const error = new Error(data.error || 'Sign in required.');
+        error.authFailure = true;
+        lock();
+        throw error;
+      }
+      if (response.status === 202) {
+        submit.textContent = 'Deploying — pulling the image can take a few minutes…';
+        finish(await pollDeployResult(payload.name, seconds => {
+          submit.textContent = `Deploying… ${seconds}s (pulling the image can take a few minutes)`;
+        }));
+        return;
+      }
+      if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
+      finish(data);
+    } catch (error) {
+      // fetch() rejects with a TypeError only when the network itself failed;
+      // the deploy may still have started server-side, so try to recover its
+      // result before reporting an error.
+      const networkFailure = error.name === 'TypeError';
+      let message = networkFailure
+        ? 'Network error — the request may not have reached the server. Check your connection and try again.'
+        : error.message;
+      if (networkFailure && !error.authFailure) {
+        try {
+          submit.textContent = 'Checking whether the deploy started…';
+          const status = await deployStatus(payload.name);
+          if (status && status.status === 'done') { finish(status.result); return; }
+          if (status && status.status === 'error') message = status.error || 'Deployment failed.';
+          else if (status && status.status === 'starting') {
+            submit.textContent = 'Deploying — pulling the image can take a few minutes…';
+            finish(await pollDeployResult(payload.name));
+            return;
+          }
+        } catch (recoverError) {
+          if (recoverError.authFailure) { $('#deploy-error').textContent = recoverError.message; return; }
+          message = recoverError.message || message;
+        }
+      }
+      $('#deploy-error').textContent = message;
+      submit.disabled = false; submit.innerHTML = 'Deploy container <span>↗</span>';
+    }
   };
 }
 function renderResult(result) {
   const db = state.databases.find(item => item.id === result.type);
-  showModal(`<div class="result-title"><div class="engine-icon ${db.color}">${escapeHtml(db.icon)}</div><div><h2 id="modal-title">Database is launching</h2><p>${escapeHtml(result.name)} · ${escapeHtml(db.name)} · Port ${result.port}</p></div></div><div class="success-mark"><span>●</span> Container created successfully</div><div class="connection-box"><label>CONNECTION STRING</label><div class="connection-row"><code id="connection-string">${escapeHtml(result.connectionString)}</code><button id="copy-connection">Copy</button></div></div><div class="credential-grid"><div class="credential"><label>USERNAME</label><code>${escapeHtml(result.username)}</code><button data-copy="${escapeHtml(result.username)}" title="Copy username">⧉</button></div><div class="credential"><label>PASSWORD</label><code>${escapeHtml(result.password)}</code><button data-copy="${escapeHtml(result.password)}" title="Copy password">⧉</button></div><div class="credential"><label>DATABASE</label><code>${escapeHtml(result.database)}</code><button data-copy="${escapeHtml(result.database)}" title="Copy database">⧉</button></div><div class="credential"><label>IMAGE</label><code>${escapeHtml(result.image)}</code></div></div><div class="result-warning">Save this connection string somewhere secure. It is kept in this browser tab for convenience and is not stored by the server. Initial database startup may take a few seconds.</div><button class="primary-btn result-done" id="result-done">Done</button>`);
+  showModal(`<div class="result-title"><div class="engine-icon ${db.color}">${escapeHtml(db.icon)}</div><div><h2 id="modal-title">Database is launching</h2><p>${escapeHtml(result.name)} · ${escapeHtml(db.name)} · Port ${result.port}</p></div></div><div class="success-mark"><span>●</span> Container created successfully</div><div class="connection-box"><label>CONNECTION STRING</label><div class="connection-row"><code id="connection-string">${escapeHtml(result.connectionString)}</code><button id="copy-connection">Copy</button></div></div><div class="credential-grid"><div class="credential"><label>USERNAME</label><code>${escapeHtml(result.username)}</code><button data-copy="${escapeHtml(result.username)}" title="Copy username">⧉</button></div><div class="credential"><label>PASSWORD</label><code>${escapeHtml(result.password)}</code><button data-copy="${escapeHtml(result.password)}" title="Copy password">⧉</button></div><div class="credential"><label>DATABASE</label><code>${escapeHtml(result.database)}</code><button data-copy="${escapeHtml(result.database)}" title="Copy database">⧉</button></div><div class="credential"><label>IMAGE</label><code>${escapeHtml(result.image)}</code></div></div><div class="result-warning">Save this connection string somewhere secure. It is kept in this browser tab for convenience and is never written to disk by the server. Initial database startup may take a few seconds.</div><button class="primary-btn result-done" id="result-done">Done</button>`);
   $('#copy-connection').onclick = () => copy(result.connectionString);
   document.querySelectorAll('.credential [data-copy]').forEach(button => button.onclick = () => copy(button.dataset.copy));
   $('#result-done').onclick = () => { closeModal(); switchView('overview'); };
