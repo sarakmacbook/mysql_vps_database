@@ -12,3 +12,21 @@
 .security-grid{display:grid;grid-template-columns:1fr 1fr;gap:13px}.security-card{background:#fff;border:1px solid var(--line);border-radius:7px;padding:19px;min-width:0}.security-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.security-card h2{font-size:14px;margin:0}.security-card-sub{font-size:11px;color:#858b82;line-height:1.6;margin:8px 0 15px}.security-note{color:#707a68;background:#f1f3ee;border-radius:4px;padding:9px 10px;font-size:10px;line-height:1.6;margin-top:10px}.security-note code{font:10px var(--mono)}
 .passkey-list{display:grid;gap:8px}.passkey-row{display:flex;align-items:center;gap:11px;border:1px solid var(--line);border-radius:6px;padding:10px 12px}.passkey-icon{width:32px;height:32px;border-radius:7px;background:#e3f4e2;color:#4a8a43;display:grid;place-items:center;font-size:15px;flex:none}.passkey-main{flex:1;min-width:0}.passkey-main b{font-size:12px;display:block}.passkey-main small{font:10px var(--mono);color:#92988e;display:block;margin-top:4px;overflow-wrap:anywhere}
 @media(max-width:760px){.security-grid{grid-template-columns:1fr}}
+
+/* --- Backups view --- */
+.backup-toolbar{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap;background:#fff;border:1px solid var(--line);border-radius:7px;padding:16px 18px;margin-bottom:6px}
+.backup-toolbar .field{display:flex;flex-direction:column;gap:6px;min-width:210px}
+.backup-toolbar .field label{font:10px var(--mono);color:#92988e;letter-spacing:.6px;text-transform:uppercase}
+.backup-toolbar select{border:1px solid #e2e5dd;border-radius:5px;padding:10px 11px;font-size:12px;background:#fbfcf9;color:var(--ink);min-height:38px;max-width:340px}
+.backup-toolbar select:disabled{opacity:.55}
+.backup-toolbar .outline-btn{min-height:38px;padding:10px 14px}
+.backup-toolbar .primary-btn{min-height:38px}
+.toolbar-spacer{flex:1;min-width:0}
+.badge{font:10px var(--mono);background:#eef2e9;color:#5d7551;border-radius:4px;padding:5px 8px;margin-left:auto;white-space:nowrap}
+.badge.off{background:#f1f2ef;color:#9aa096}
+.schedule-row .install-main{flex:1;min-width:0}
+.backup-file-row .install-main{flex:1;min-width:160px}
+.backup-file-row .install-main b{overflow-wrap:anywhere}
+.backup-file-row .connection-preview code{white-space:nowrap}
+#backup-empty h3,#backup-empty p{margin-bottom:6px}
+@media(max-width:760px){.backup-toolbar{flex-direction:column;align-items:stretch}.toolbar-spacer{display:none}.backup-toolbar .field{min-width:0}.backup-toolbar select{max-width:none}.backup-file-row{flex-wrap:wrap}}

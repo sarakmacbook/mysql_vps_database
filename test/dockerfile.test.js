@@ -8,10 +8,11 @@ test('panel starts Node directly instead of the base image shell entrypoint', ()
 
   assert.match(dockerfile, /^ENTRYPOINT \["node"\]$/m);
   assert.match(dockerfile, /^CMD \["server\.js"\]$/m);
-  // The WebAuthn module must ship in the image and in installer copies.
-  assert.match(dockerfile, /COPY package\.json server\.js webauthn\.js \.\//);
+  // The WebAuthn and backups modules must ship in the image and in installer copies.
+  assert.match(dockerfile, /COPY package\.json server\.js webauthn\.js backups\.js \.\//);
   const installer = fs.readFileSync(path.join(__dirname, '..', 'install.sh'), 'utf8');
   assert.match(installer, /"\$src"\/webauthn\.js/);
+  assert.match(installer, /"\$src"\/backups\.js/);
 });
 
 test('panel image is pinned to the Alpine 3.20 baseline older Docker hosts can start', () => {

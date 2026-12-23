@@ -454,7 +454,7 @@ copy_panel_files() {
     info 'Installer is running from the install directory; reusing files already there.'
     return 0
   fi
-  cp -a "$src"/Dockerfile "$src"/compose.yaml "$src"/.dockerignore "$src"/package.json "$src"/server.js "$src"/webauthn.js "$src"/install.sh "$src"/uninstall.sh "$src"/public "$INSTALL_DIR"/
+  cp -a "$src"/Dockerfile "$src"/compose.yaml "$src"/.dockerignore "$src"/package.json "$src"/server.js "$src"/webauthn.js "$src"/backups.js "$src"/install.sh "$src"/uninstall.sh "$src"/public "$INSTALL_DIR"/
   # install.py is the Python entry point; tolerate sources predating it.
   for file in install.py; do
     [[ -f "$src/$file" ]] && cp -a "$src/$file" "$INSTALL_DIR"/

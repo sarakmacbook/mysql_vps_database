@@ -9,7 +9,7 @@ FROM node:22-alpine3.20
 
 RUN apk add --no-cache docker-cli
 WORKDIR /app
-COPY package.json server.js webauthn.js ./
+COPY package.json server.js webauthn.js backups.js ./
 COPY public ./public
 ENV NODE_ENV=production PORT=3000
 EXPOSE 3000

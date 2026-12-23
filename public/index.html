@@ -17,6 +17,7 @@
       <div class="side-label">WORKSPACE</div>
       <button class="nav-item active" data-view="overview" title="Overview" aria-label="Overview"><span class="nav-icon">▦</span>Overview</button>
       <button class="nav-item" data-view="databases" title="Databases" aria-label="Databases"><span class="nav-icon">◈</span>Databases <span class="nav-count" id="db-count">0</span></button>
+      <button class="nav-item" data-view="backups" title="Backups" aria-label="Backups"><span class="nav-icon">⇩</span>Backups <span class="nav-count" id="backup-count">0</span></button>
       <button class="nav-item" data-view="security" title="Security" aria-label="Security"><span class="nav-icon">✦</span>Security <span class="nav-count" id="passkey-count">0</span></button>
       <div class="side-bottom"><div class="side-divider"></div><div class="server-pill"><span class="pulse"></span><span><b>Docker engine</b><small id="engine-status">Connecting…</small></span></div><div class="user-row"><div class="avatar">DB</div><span><b>Database panel</b><small>Self-hosted</small></span><button id="logout" class="logout" title="Sign out">↗</button></div></div>
     </aside>
@@ -30,6 +31,23 @@
         <div class="footnote"><span>✳</span><span>Managed by your Docker engine · Data lives in a persistent Docker volume</span><span class="mono" id="server-time"></span></div>
       </section>
       <section id="databases-view" class="view hidden"><div class="page-heading"><div><div class="eyebrow muted-eyebrow">THE CATALOG</div><h1>Choose your engine<span class="brand-dot">.</span></h1><p>One click to deploy. Your credentials are generated securely and shown only once.</p></div><div class="catalog-mark">05 <small>ENGINES</small></div></div><div class="database-grid" id="database-grid"></div><div class="catalog-note"><span>✳</span><span>Each deployment includes a persistent volume and automatic restart policy.</span></div></section>
+      <section id="backups-view" class="view hidden">
+        <div class="page-heading"><div><div class="eyebrow muted-eyebrow">DATA PROTECTION</div><h1>Backups<span class="brand-dot">.</span></h1><p>Run, schedule, download, restore and delete database backups stored on this server.</p></div><div class="catalog-mark">⇩ <small>BACKUPS</small></div></div>
+        <div class="backup-toolbar">
+          <div class="field"><label for="datastore-select">Storage directory</label><select id="datastore-select"></select></div>
+          <button class="outline-btn" id="add-datastore">＋ Add directory</button>
+          <button class="outline-btn" id="remove-datastore" title="Remove the selected directory from the panel's list; its files stay on the server">Remove</button>
+          <div class="toolbar-spacer"></div>
+          <div class="field"><label for="backup-target">Database</label><select id="backup-target"></select></div>
+          <button class="primary-btn" id="run-backup">Back up now <span>↗</span></button>
+        </div>
+        <div class="section-heading"><div><div class="eyebrow muted-eyebrow">AUTOMATION</div><h2>Schedules <span id="schedule-count"></span></h2></div></div>
+        <div id="schedule-list" class="installation-list"></div>
+        <div class="section-heading"><div><div class="eyebrow muted-eyebrow">STORED FILES</div><h2 id="backup-file-heading">Backups</h2></div><button class="text-button" id="refresh-backups">↻ &nbsp;Refresh</button></div>
+        <div id="backup-list" class="installation-list"></div>
+        <div id="backup-empty" class="empty-state hidden"><h3>No backups yet.</h3><p>Choose a database above and press “Back up now”, or turn on a schedule.</p></div>
+        <div class="catalog-note"><span>✳</span><span>Files are written to the selected directory on this server through a short-lived helper container. Uninstalling Dockbase does not delete them.</span></div>
+      </section>
       <section id="security-view" class="view hidden"><div class="page-heading"><div><div class="eyebrow muted-eyebrow">ACCESS &amp; SIGN-IN</div><h1>Security<span class="brand-dot">.</span></h1><p>Sign in with your password, or add a passkey for passwordless access.</p></div><div class="catalog-mark">✦ <small>PASSKEYS</small></div></div><div class="security-grid"><div class="security-card"><div class="security-card-head"><h2>Passkeys</h2><button class="primary-btn" id="add-passkey"><span>＋</span> Add a passkey</button></div><p class="security-card-sub">Passkeys let you sign in with your fingerprint, face, or security key instead of typing your password.</p><div id="passkey-list" class="passkey-list"></div><div id="passkey-empty" class="security-note">No passkeys yet. Add one to sign in without your password.</div><div id="passkey-support-note" class="security-note hidden">Passkeys require HTTPS (or localhost) and a modern browser. They are unavailable on this address.</div></div><div class="security-card"><div class="security-card-head"><h2>Password</h2></div><p class="security-card-sub">Your password (8 characters or more) protects this panel and is stored scrypt-hashed on the server. It is never saved in the browser after sign-in: each sign-in exchanges it for a session token that expires after 7 days.</p><div class="security-note">Password sign-in stays available even when passkeys are added. To rotate it, re-run first-run setup with a fresh panel setup file.</div></div></div><div class="catalog-note"><span>✳</span><span>Passkeys are verified server-side with WebAuthn; the panel never sees your private key.</span></div></section>
     </main>
   </div>
