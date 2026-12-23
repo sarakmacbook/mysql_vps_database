@@ -196,6 +196,9 @@ if (( ${#volumes[@]} )); then
 fi
 [[ -e "$install_dir_real" ]] && info "  - the installation directory $install_dir_real (including the panel credentials)"
 info ''
+info 'Backup files in your storage directories (for example /srv/dockbase-backups) are plain files on this server:'
+info 'they are not part of Docker and are left untouched.'
+info ''
 info 'This cannot be undone.'
 
 if (( ASSUME_YES )); then

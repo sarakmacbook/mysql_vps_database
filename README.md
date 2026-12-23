@@ -48,6 +48,7 @@ mysql://user:password@db-host:3306/p2p
 - **Passkey sign-in (WebAuthn):** register platform authenticators (fingerprint, face) and security keys from the Security page and sign in without the password. Ceremonies are verified server-side with signature counter clone detection; passkeys require HTTPS (or localhost).
 - **Session tokens:** signing in exchanges the password for an HMAC-signed session token (7-day expiry) so the raw password is not kept in the browser.
 - **Start, stop and restart** managed containers from the installations list; the list auto-refreshes while containers are in a transitional state.
+- **Backups from the web UI:** run a backup now, schedule daily runs with optional cleanup, then download, restore or delete the files from the **Backups** page. The storage directory is a path on the VPS that you choose (default `/srv/dockbase-backups`); a short-lived helper container writes there, so the files outlive panel uninstalls.
 - **Security defaults:** Content-Security-Policy and other security headers on every response, `no-store` API responses, and per-IP rate limiting on the setup and authentication paths.
 - **Resilient deploys:** long image pulls never break the request — the panel answers immediately, delivers the generated credentials by polling, and recovers them even if the browser connection drops mid-deploy.
 - **Persistent data:** every engine gets a labeled named volume; removing a container never deletes its data.
@@ -222,6 +223,17 @@ Passkey notes:
 - `PANEL_ORIGINS` (comma-separated exact origins such as `https://panel.example.com`) pins accepted client-data origins when the panel sits behind a proxy that rewrites `Host`.
 - Only passkey public keys are stored on the server, in the same panel setup file as the password verifier. The private key never leaves your device.
 
+## Backups
+
+The **Backups** page runs database backups from the panel and manages where they are stored.
+
+- **Storage directories (datastores).** Backups are written to a directory on the VPS — `/srv/dockbase-backups` by default. Add more directories (another disk, a mount point) with **Add directory** and switch between them in the selector; the list persists in `state/backups.json` inside the `dockbase-panel-config` volume. The panel container cannot see host paths itself, so every file operation runs in a short-lived helper container that bind-mounts the directory (Alpine by default; override with `BACKUP_HELPER_IMAGE`).
+- **Formats.** MySQL/MariaDB: gzipped `mysqldump`/`mariadb-dump` with routines, events, triggers and a single transaction. PostgreSQL: `pg_dump -Fc`. MongoDB: `mongodump --archive --gzip`. Redis: an RDB snapshot from `redis-cli --rdb`.
+- **Runs.** *Back up now* — and the **Backup** button on each running database — streams a dump and shows live byte progress. Only one backup or restore per database runs at a time.
+- **Schedules.** Per database: a daily run time (server clock) and an optional *keep N* value; after a scheduled run the oldest backups of that database beyond N are deleted. Manual runs are never auto-deleted.
+- **Download, restore, delete.** Restore overwrites the current contents of the target database (Redis restores stop the container briefly, install the snapshot as `dump.rdb` *and* as the base file of a fresh multi-part AOF, so a container launched with `--appendonly yes` boots straight from the restored data).
+- **Safety.** Both ends of the stream use random marker handshakes: Docker closes an exec's output pipe two seconds after the process exits, which can silently truncate a slow download — the dump process therefore never exits until the panel acknowledges the final marker, and a file is only published when its completion trailer arrived intact. Files are written `0600`, and `uninstall.sh` never deletes them: they live outside Docker and outside the install directory.
+
 ## Panel API reference
 
 Every endpoint except `/api/health`, `/api/setup-status`, `/api/setup`, `/api/login`, and the two `/api/passkey/login/*` endpoints requires authentication — the password, a session token, or `PANEL_TOKEN` as the Bearer value:
@@ -251,10 +263,23 @@ curl -H "Authorization: Bearer <password-or-session-token>" http://HOST:3000/api
 | POST | `/api/installations/:name/stop` | Stop a managed container |
 | POST | `/api/installations/:name/restart` | Restart a managed container |
 | DELETE | `/api/installations/:name` | Remove the container; its volume and data are kept |
+| GET | `/api/backups` | Storage directories, the default directory, and backup schedules |
+| POST | `/api/backups` | Start a backup — `{"name":"mysql-p2p","datastore":"/srv/dockbase-backups"}` (`datastore` optional, defaults to the default directory). Returns `202` with a job id |
+| GET | `/api/backups/list?datastore=…` | List backup files in a storage directory (`name`, `size`, `modifiedAt`) |
+| GET | `/api/backups/download?datastore=…&file=…` | Stream one backup file as an attachment |
+| DELETE | `/api/backups?datastore=…&file=…` | Delete a backup file |
+| POST | `/api/backups/restore` | Restore a backup — `{"name":…,"file":…,"datastore":…}`. Returns `202` with a job id. **Overwrites current data** |
+| GET | `/api/backups/jobs/:id` | Poll a backup/restore job: `{"status":"running"\|"done"\|"error", "bytes":…, "file":…}` |
+| DELETE | `/api/backups/jobs/:id` | Acknowledge a finished job; drops it from memory (15 minutes) |
+| GET | `/api/backups/datastores` | List storage directories |
+| POST | `/api/backups/datastores` | Add a storage directory — `{"path":"/srv/backups"}` (created and checked for writability) |
+| DELETE | `/api/backups/datastores?path=…` | Remove a directory from the list; its files are kept |
+| GET | `/api/backups/schedules` | List backup schedules |
+| POST | `/api/backups/schedules/:name` | Save a schedule — `{"enabled":true,"dailyAt":"02:00","keep":7,"datastore":…}` |
 
 Lifecycle and delete actions apply only to containers labeled `database-panel.managed=true`.
 
-Error codes: `400` invalid input · `401` invalid password, session, or passkey · `404` unknown route or unmanaged container · `409` Docker name/port conflict, a leftover data volume from a removed container, or an already registered passkey · `413` request body too large · `429` rate limited (check `Retry-After`) · `502` Docker daemon or timeout error.
+Error codes: `400` invalid input · `401` invalid password, session, or passkey · `404` unknown route or unmanaged container · `409` Docker name/port conflict, a leftover data volume from a removed container, an already registered passkey, or a backup/restore already in progress · `413` request body too large · `429` rate limited (check `Retry-After`) · `502` Docker daemon or timeout error.
 
 ### How deploy results are delivered
 
@@ -283,7 +308,7 @@ If you want a managed PostgreSQL database on Railway or Render, create a Postgre
 - The host field changes the connection URL shown in the UI; it does not configure DNS or the firewall. Enter the IP address or DNS name clients should use.
 - Generated connection URLs are shown immediately after install and kept in the current browser tab’s session storage for convenience. They are never written to disk by the panel: the server holds a deploy result in memory only until your browser acknowledges receipt (or for 15 minutes at most). Copy and store them securely.
 - Credentials are applied as Docker environment variables during initialization. For MySQL/MariaDB the application user gets the displayed password, while the database root user gets a separate random password that is not shown.
-- Persisted data lives in named Docker volumes (`<container-name>-data`) labeled `database-panel.managed=true`. Back up those volumes using your normal Docker backup procedure.
+- Persisted data lives in named Docker volumes (`<container-name>-data`) labeled `database-panel.managed=true`. Use the panel's [Backups](#backups) page to dump each database into a directory on the server; those files are plain files on the host, are written `0600`, and are not removed by `uninstall.sh`.
 - The panel does not terminate TLS itself. Put it behind HTTPS (a reverse proxy or the installer's trusted-network expectation) so the password, session tokens, and connection URLs are never sent over plaintext HTTP.
 
 ## Tests

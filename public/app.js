@@ -37,10 +37,12 @@ function toast(message) {
 function switchView(view) {
   $('#overview-view').classList.toggle('hidden', view !== 'overview');
   $('#databases-view').classList.toggle('hidden', view !== 'databases');
+  $('#backups-view').classList.toggle('hidden', view !== 'backups');
   $('#security-view').classList.toggle('hidden', view !== 'security');
-  $('#crumb').textContent = view === 'overview' ? 'Overview' : view === 'databases' ? 'Databases' : 'Security';
+  $('#crumb').textContent = { overview: 'Overview', databases: 'Databases', backups: 'Backups', security: 'Security' }[view] || 'Overview';
   document.querySelectorAll('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.view === view));
   if (view === 'security') renderSecurity();
+  if (view === 'backups') renderBackups();
 }
 function connectionFor(name) { return sessionStorage.getItem(`connection:${name}`) || ''; }
 let pollTimer = null;
@@ -85,13 +87,14 @@ function renderInstallations(error = '') {
     const uri = connectionFor(item.name);
     const running = item.state === 'running';
     const actions = running
-      ? `<button class="copy-btn" data-action="stop" data-name="${escapeHtml(item.name)}">Stop</button><button class="copy-btn" data-action="restart" data-name="${escapeHtml(item.name)}">Restart</button>`
+      ? `<button class="copy-btn" data-action="stop" data-name="${escapeHtml(item.name)}">Stop</button><button class="copy-btn" data-action="restart" data-name="${escapeHtml(item.name)}">Restart</button><button class="copy-btn" data-quick-backup="${escapeHtml(item.name)}" title="Back up this database to the selected storage directory">Backup</button>`
       : `<button class="copy-btn" data-action="start" data-name="${escapeHtml(item.name)}">Start</button>`;
     return `<article class="installation-card"><div class="engine-icon ${iconClass(type)}">${iconText(type)}</div><div class="install-main"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.image)}</small></div><div class="connection-preview"><code title="${uri ? escapeHtml(uri) : 'Connection URL is available after deployment'}">${uri ? escapeHtml(uri) : `${escapeHtml(typeName)} · ${escapeHtml(item.status)}`}</code>${uri ? `<button class="copy-btn" data-copy="${escapeHtml(uri)}">Copy URL</button>` : ''}</div><span class="status-tag status-${escapeHtml(item.state)}">${escapeHtml(item.state)}</span><div class="card-actions">${actions}<button class="danger-btn" data-remove="${escapeHtml(item.name)}" title="Remove container (data volume is kept)">Remove</button></div></article>`;
   }).join('');
   list.querySelectorAll('[data-copy]').forEach(button => button.onclick = () => copy(button.dataset.copy));
   list.querySelectorAll('[data-remove]').forEach(button => button.onclick = () => confirmRemove(button.dataset.remove));
   list.querySelectorAll('[data-action]').forEach(button => button.onclick = () => runAction(button.dataset.action, button.dataset.name, button));
+  list.querySelectorAll('[data-quick-backup]').forEach(button => button.onclick = () => quickBackup(button.dataset.quickBackup, button));
 }
 function renderCatalog() {
   $('#database-grid').innerHTML = state.databases.map(db => `<article class="database-card"><div class="card-top"><div class="engine-icon ${db.color}">${escapeHtml(db.icon)}</div><span class="port-label">PORT ${db.port}</span></div><h3>${escapeHtml(db.name)}</h3><p>${escapeHtml(db.description)}</p><div class="card-footer"><span class="image-tag">${escapeHtml(db.image)}</span><button class="deploy-btn" data-deploy="${db.id}">Deploy <span>↗</span></button></div></article>`).join('');
@@ -398,6 +401,284 @@ async function removePasskey(id, button) {
     button.disabled = false;
   }
 }
+
+// --- Backups ---------------------------------------------------------------
+// Storage directories live on the VPS; the panel reaches them through helper
+// containers, so every path in this section is a server-side path, not one
+// this browser can see.
+const backupState = { datastores: [], defaultDatastore: '', schedules: [], files: [], selected: '' };
+const backupExtTypes = { 'sql.gz': 'mysql', dump: 'postgres', 'archive.gz': 'mongodb', rdb: 'redis' };
+function formatBytes(value) {
+  const bytes = Number(value) || 0;
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let scaled = bytes / 1024;
+  let index = 0;
+  while (scaled >= 1024 && index < units.length - 1) { scaled /= 1024; index += 1; }
+  return `${scaled >= 10 ? scaled.toFixed(0) : scaled.toFixed(1)} ${units[index]}`;
+}
+function formatWhen(epochSeconds) {
+  try { return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(Number(epochSeconds) * 1000)); }
+  catch { return new Date(Number(epochSeconds) * 1000).toISOString(); }
+}
+function installationFromFile(fileName) {
+  const match = /^(.+)-\d{8}-\d{6}\./.exec(fileName);
+  return match ? match[1] : '';
+}
+function typeFromFileName(fileName) {
+  for (const [ext, type] of Object.entries(backupExtTypes)) if (fileName.endsWith(`.${ext}`)) return type;
+  return 'mysql';
+}
+async function pollBackupJob(id, onTick) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 60 * 60 * 1000) {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    let job;
+    try {
+      const response = await fetch(`/api/backups/jobs/${id}`, { headers: { authorization: `Bearer ${state.token}` } });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        const error = new Error(data.error || 'Sign in required.');
+        error.authFailure = true;
+        lock();
+        throw error;
+      }
+      if (response.status === 404) throw new Error('The panel restarted before the job finished. Check the backup list for a new file.');
+      if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
+      job = data;
+    } catch (error) {
+      if (error.name === 'TypeError') continue; // transient network failure: keep polling
+      throw error;
+    }
+    if (job.status === 'running') { if (onTick) onTick(job); continue; }
+    fetch(`/api/backups/jobs/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${state.token}` } }).catch(() => {});
+    if (job.status === 'done') return job;
+    throw new Error(job.error || 'The backup failed.');
+  }
+  throw new Error('The operation is taking too long. Check the backup list in a few minutes.');
+}
+async function startBackupJob(name, { onTick } = {}) {
+  const job = await api('/api/backups', { method: 'POST', body: JSON.stringify({ name, datastore: backupState.selected || undefined }) });
+  return pollBackupJob(job.id, onTick);
+}
+async function quickBackup(name, button) {
+  if (button) button.disabled = true;
+  try {
+    toast(`Backing up ${name}…`);
+    const job = await startBackupJob(name, { onTick: current => { if (current.bytes) toast(`Backing up ${name}… ${formatBytes(current.bytes)}`); } });
+    toast(`Backup complete · ${formatBytes(job.bytes)}`);
+    if (!$('#backups-view').classList.contains('hidden')) await renderBackups();
+  } catch (error) { toast(error.message); }
+  finally { if (button) button.disabled = false; }
+}
+async function runBackupFromToolbar() {
+  const name = $('#backup-target').value;
+  if (!name) { toast('Deploy and start a database first.'); return; }
+  const button = $('#run-backup');
+  button.disabled = true;
+  try {
+    await quickBackup(name, null);
+    await renderBackups();
+  } finally { button.disabled = false; }
+}
+async function downloadBackup(fileName) {
+  try {
+    const response = await fetch(`/api/backups/download?datastore=${encodeURIComponent(backupState.selected)}&file=${encodeURIComponent(fileName)}`, {
+      headers: { authorization: `Bearer ${state.token}` },
+    });
+    if (response.status === 401) {
+      const data = await response.json().catch(() => ({}));
+      const error = new Error(data.error || 'Sign in required.');
+      error.authFailure = true;
+      lock();
+      throw error;
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || `Download failed (${response.status}).`);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    toast(`Downloaded ${fileName}`);
+  } catch (error) { toast(error.message); }
+}
+async function restoreBackup(fileName) {
+  const target = installationFromFile(fileName);
+  if (!state.installations.some(item => item.name === target)) {
+    toast('The database this backup belongs to is no longer installed.');
+    return;
+  }
+  const confirmed = confirm(`Restore ${fileName} into ${target}?\n\nThe CURRENT data in ${target} will be overwritten by this backup. This cannot be undone.`);
+  if (!confirmed) return;
+  try {
+    const job = await api('/api/backups/restore', { method: 'POST', body: JSON.stringify({ name: target, datastore: backupState.selected, file: fileName }) });
+    toast(`Restoring into ${target}…`);
+    await pollBackupJob(job.id, current => { if (current.bytes) toast(`Restoring into ${target}… ${formatBytes(current.bytes)}`); });
+    toast(`${target} restored from ${fileName}.`);
+    await refreshInstallations();
+  } catch (error) { toast(error.message); }
+}
+async function deleteBackup(fileName) {
+  if (!confirm(`Delete ${fileName} from ${backupState.selected}?\n\nThe file is removed from the server permanently.`)) return;
+  try {
+    await api(`/api/backups?datastore=${encodeURIComponent(backupState.selected)}&file=${encodeURIComponent(fileName)}`, { method: 'DELETE' });
+    toast('Backup deleted.');
+    await renderBackups();
+  } catch (error) { toast(error.message); }
+}
+function renderScheduleRows() {
+  const list = $('#schedule-list');
+  const rows = [];
+  const seen = new Set();
+  for (const item of state.installations) {
+    seen.add(item.name);
+    rows.push({ name: item.name, schedule: backupState.schedules.find(entry => entry.name === item.name) || null });
+  }
+  for (const schedule of backupState.schedules) if (!seen.has(schedule.name)) rows.push({ name: schedule.name, schedule });
+  $('#schedule-count').textContent = rows.length ? `(${rows.length})` : '';
+  if (!rows.length) {
+    list.innerHTML = '<div class="empty-state"><h3>No databases yet.</h3><p>Deploy a database first, then schedule its backups here.</p></div>';
+    return;
+  }
+  list.innerHTML = rows.map(row => {
+    const schedule = row.schedule;
+    const on = Boolean(schedule && schedule.enabled);
+    const parts = [`Daily at ${escapeHtml(schedule ? schedule.dailyAt : '02:00')}`];
+    if (on && schedule.keep) parts.push(`keep ${schedule.keep}`);
+    if (on && schedule.datastore) parts.push(escapeHtml(schedule.datastore));
+    if (schedule && schedule.lastRun) parts.push(`last ${escapeHtml(formatWhen(schedule.lastRun / 1000))}`);
+    return `<article class="installation-card schedule-row"><div class="install-main"><b>${escapeHtml(row.name)}</b><small>${on ? escapeHtml(parts.join(' · ')) : 'Manual only'}</small></div><span class="badge${on ? '' : ' off'}">${on ? 'Scheduled' : 'Off'}</span><div class="card-actions"><button class="copy-btn" data-schedule="${escapeHtml(row.name)}">Edit</button></div></article>`;
+  }).join('');
+  list.querySelectorAll('[data-schedule]').forEach(button => button.onclick = () => openScheduleEditor(button.dataset.schedule));
+}
+function openScheduleEditor(name) {
+  const schedule = backupState.schedules.find(entry => entry.name === name) || { enabled: false, dailyAt: '02:00', keep: null, datastore: null };
+  const datastoreOptions = backupState.datastores.map(entry => `<option value="${escapeHtml(entry)}" ${entry === (schedule.datastore || backupState.selected) ? 'selected' : ''}>${escapeHtml(entry)}</option>`).join('');
+  showModal(`<div class="engine-icon blue">↻</div><h2 id="modal-title">Schedule backups · ${escapeHtml(name)}</h2><p class="modal-subtitle">Runs once a day at the time below using the panel's clock. Old backups are cleaned up automatically when “keep” is set.</p><form id="schedule-form"><div class="form-grid"><div class="field wide"><label><input type="checkbox" name="enabled" id="schedule-enabled" ${schedule.enabled ? 'checked' : ''}> Automatic daily backups</label></div><div class="field"><label for="schedule-time">Run at (server time)</label><input id="schedule-time" name="dailyAt" type="time" value="${escapeHtml(schedule.dailyAt || '02:00')}" required></div><div class="field"><label for="schedule-keep">Keep this many backups</label><input id="schedule-keep" name="keep" type="number" min="1" max="365" value="${schedule.keep || ''}" placeholder="no cleanup"></div><div class="field wide"><label for="schedule-datastore">Storage directory</label><select id="schedule-datastore" name="datastore">${datastoreOptions}</select></div></div><div class="modal-error" id="schedule-error"></div><div class="modal-actions"><button class="cancel-btn" type="button" id="cancel-schedule">Cancel</button><button class="primary-btn modal-submit" type="submit">Save schedule <span>↗</span></button></div></form>`);
+  $('#cancel-schedule').onclick = closeModal;
+  $('#schedule-form').onsubmit = async event => {
+    event.preventDefault();
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    submit.disabled = true;
+    $('#schedule-error').textContent = '';
+    const keepValue = $('#schedule-keep').value;
+    try {
+      await api(`/api/backups/schedules/${encodeURIComponent(name)}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: $('#schedule-enabled').checked,
+          dailyAt: $('#schedule-time').value,
+          keep: keepValue ? Number(keepValue) : null,
+          datastore: $('#schedule-datastore').value || null,
+        }),
+      });
+      closeModal();
+      toast('Schedule saved.');
+      await renderBackups();
+    } catch (error) {
+      $('#schedule-error').textContent = error.message;
+      submit.disabled = false;
+    }
+  };
+}
+function openAddDatastore() {
+  showModal(`<div class="engine-icon blue">DIR</div><h2 id="modal-title">Add a storage directory</h2><p class="modal-subtitle">Backups will be written to this directory on the server. It is created if it does not exist.</p><form id="datastore-form"><div class="form-grid"><div class="field wide"><label for="datastore-path">Directory path</label><input id="datastore-path" name="path" value="/srv/dockbase-backups" required maxlength="400" placeholder="/srv/dockbase-backups"><span class="field-hint">An absolute path on the VPS, for example /srv/backups or /mnt/backup-disk/db. Must not contain “..”.</span></div></div><div class="modal-error" id="datastore-error"></div><div class="modal-actions"><button class="cancel-btn" type="button" id="cancel-datastore">Cancel</button><button class="primary-btn modal-submit" type="submit">Add directory <span>↗</span></button></div></form>`);
+  $('#cancel-datastore').onclick = closeModal;
+  $('#datastore-form').onsubmit = async event => {
+    event.preventDefault();
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    submit.disabled = true;
+    $('#datastore-error').textContent = '';
+    try {
+      const result = await api('/api/backups/datastores', { method: 'POST', body: JSON.stringify({ path: $('#datastore-path').value.trim() }) });
+      backupState.selected = normalizeDatastorePath($('#datastore-path').value);
+      closeModal();
+      toast('Storage directory added.');
+      await renderBackups();
+    } catch (error) {
+      $('#datastore-error').textContent = error.message;
+      submit.disabled = false;
+    }
+  };
+}
+function normalizeDatastorePath(value) { return String(value).trim().replace(/\/+$/, ''); }
+async function removeSelectedDatastore() {
+  const selected = backupState.selected;
+  if (!selected) return;
+  if (!confirm(`Remove ${selected} from the panel's list of storage directories?\n\nThe files inside it stay on the server; only the list entry is removed.`)) return;
+  try {
+    await api(`/api/backups/datastores?path=${encodeURIComponent(selected)}`, { method: 'DELETE' });
+    backupState.selected = '';
+    toast('Storage directory removed. Its files were kept.');
+    await renderBackups();
+  } catch (error) { toast(error.message); }
+}
+async function renderBackups() {
+  let overview;
+  try { overview = await api('/api/backups'); }
+  catch (error) { if (!error.authFailure) toast(error.message); return; }
+  backupState.datastores = overview.datastores;
+  backupState.defaultDatastore = overview.default;
+  backupState.schedules = overview.schedules;
+  if (!backupState.selected || !backupState.datastores.includes(backupState.selected)) backupState.selected = backupState.defaultDatastore || '';
+  const datastoreSelect = $('#datastore-select');
+  datastoreSelect.innerHTML = backupState.datastores.length
+    ? backupState.datastores.map(entry => `<option value="${escapeHtml(entry)}"${entry === backupState.selected ? ' selected' : ''}>${escapeHtml(entry)}</option>`).join('')
+    : '<option value="">No directory yet</option>';
+  datastoreSelect.disabled = !backupState.datastores.length;
+  $('#remove-datastore').disabled = !backupState.selected;
+  const running = state.installations.filter(item => item.state === 'running');
+  const targetSelect = $('#backup-target');
+  targetSelect.innerHTML = running.length
+    ? running.map(item => `<option value="${escapeHtml(item.name)}">${escapeHtml(item.name)} · ${escapeHtml(names[item.type] || item.type || 'database')}</option>`).join('')
+    : '<option value="">No running database</option>';
+  $('#run-backup').disabled = !running.length || !backupState.datastores.length;
+  renderScheduleRows();
+  const listEl = $('#backup-list');
+  const emptyEl = $('#backup-empty');
+  if (!backupState.selected) {
+    backupState.files = [];
+    listEl.innerHTML = '';
+    emptyEl.classList.remove('hidden');
+    $('#backup-file-heading').textContent = 'Backups';
+    $('#backup-count').textContent = '0';
+    return;
+  }
+  let files;
+  try { ({ backups: files } = await api(`/api/backups/list?datastore=${encodeURIComponent(backupState.selected)}`)); }
+  catch (error) {
+    if (!error.authFailure) toast(error.message);
+    listEl.innerHTML = '';
+    emptyEl.classList.remove('hidden');
+    return;
+  }
+  backupState.files = files;
+  $('#backup-count').textContent = String(files.length);
+  $('#backup-file-heading').textContent = `Backups (${files.length})`;
+  emptyEl.classList.toggle('hidden', files.length > 0);
+  listEl.innerHTML = files.map(file => {
+    const owner = installationFromFile(file.name);
+    const installed = state.installations.find(item => item.name === owner);
+    const type = installed ? (installed.type || typeFromFileName(file.name)) : typeFromFileName(file.name);
+    const restoreable = Boolean(installed);
+    return `<article class="installation-card backup-file-row"><div class="engine-icon ${iconClass(type)}">${iconText(type)}</div><div class="install-main"><b>${escapeHtml(file.name)}</b><small>${escapeHtml(names[type] || type)} · ${formatBytes(file.size)} · ${escapeHtml(owner || 'unknown database')}</small></div><div class="connection-preview"><code>${escapeHtml(formatWhen(file.modifiedAt))}</code></div><div class="card-actions"><button class="copy-btn" data-dl="${escapeHtml(file.name)}">Download</button><button class="copy-btn" data-restore="${escapeHtml(file.name)}"${restoreable ? '' : ' disabled title="The database this backup belongs to is not installed"'}>Restore</button><button class="danger-btn" data-del="${escapeHtml(file.name)}">Delete</button></div></article>`;
+  }).join('');
+  listEl.querySelectorAll('[data-dl]').forEach(button => button.onclick = () => downloadBackup(button.dataset.dl));
+  listEl.querySelectorAll('[data-restore]').forEach(button => button.onclick = () => restoreBackup(button.dataset.restore));
+  listEl.querySelectorAll('[data-del]').forEach(button => button.onclick = () => deleteBackup(button.dataset.del));
+}
+$('#refresh-backups').onclick = renderBackups;
+$('#datastore-select').onchange = event => { backupState.selected = event.target.value; renderBackups(); };
+$('#run-backup').onclick = runBackupFromToolbar;
+$('#add-datastore').onclick = openAddDatastore;
+$('#remove-datastore').onclick = removeSelectedDatastore;
 
 // --- Sign-in / first-run setup ---------------------------------------------
 let authStatus = { setupRequired: false, passwordLogin: true, passkeyLogin: false };

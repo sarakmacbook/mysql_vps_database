@@ -360,6 +360,19 @@ function safeHost(value) {
   if (typeof value !== 'string' || value.length > 253 || !/^[a-zA-Z0-9.-]+$/.test(value) || value.startsWith('-')) throw new HttpError(400, 'Host must be a hostname or IP address (no protocol or port).');
   return value;
 }
+// Backup API and scheduler: datastore selection, runs, downloads, restores.
+// Created here so the service reuses the panel's Docker helper, error types,
+// and validators. State lives in backups.json next to the panel setup file.
+const backups = require('./backups.js').createBackupService({
+  docker,
+  DB_TYPES,
+  HttpError,
+  json,
+  SECURITY_HEADERS,
+  configFile: CONFIG_FILE,
+  readBody: body,
+  safeName,
+});
 function sendFile(req, res, filename, contentType) {
   fs.readFile(path.join(ROOT, 'public', filename), (err, data) => {
     if (err) { res.writeHead(404, SECURITY_HEADERS); return res.end('Not found'); }
@@ -556,6 +569,12 @@ async function route(req, res) {
     return json(res, 401, { error: looksLikeSession(bearer) ? 'Session expired. Sign in again.' : 'Invalid panel password.' });
   }
   try {
+    // Own prefix, so it must be matched before the installation catch-alls.
+    if (pathname === '/api/backups' || pathname.startsWith('/api/backups/')) {
+      const handled = await backups.handle(req, res, pathname);
+      if (handled) return;
+      return json(res, 404, { error: 'API route not found.' });
+    }
     if (req.method === 'GET' && pathname === '/api/databases') {
       const items = Object.entries(DB_TYPES).map(([id, db]) => ({ id, name: db.name, image: db.image, port: db.port, description: db.description, icon: db.icon, color: db.color }));
       return json(res, 200, { databases: items });
@@ -728,6 +747,7 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(auth.password ? 'Panel password is configured.' : `First-run setup is available at http://0.0.0.0:${PORT}/`);
   if (auth.passkeys.length) console.log(`${auth.passkeys.length} passkey(s) configured for sign-in.`);
   if (process.env.PANEL_TOKEN) console.log('Panel password is provided by PANEL_TOKEN.');
+  backups.startScheduler();
 });
 
 let shuttingDown = false;
@@ -735,6 +755,7 @@ function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`${signal} received, shutting down...`);
+  backups.stopScheduler();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(1), 10000).unref();
 }
